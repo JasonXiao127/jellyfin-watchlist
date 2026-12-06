@@ -1,4 +1,3 @@
-using System.Threading.Channels;
 using Jellyfin.Plugin.Watchlist.Logic;
 using Jellyfin.Plugin.Watchlist.Models;
 using MediaBrowser.Controller.Entities.Movies;
@@ -26,13 +25,7 @@ public sealed class WatchlistHostedService : IHostedService, IDisposable
     private readonly ILibraryManager _libraryManager;
     private readonly WatchlistService _watchlistService;
     private readonly ILogger<WatchlistHostedService> _logger;
-    private readonly Channel<WorkItem> _channel = Channel.CreateBounded<WorkItem>(
-        new BoundedChannelOptions(5000)
-        {
-            SingleReader = true,
-            SingleWriter = false,
-            FullMode = BoundedChannelFullMode.DropOldest
-        });
+    private readonly WatchlistWorkQueue _queue;
 
     private readonly CancellationTokenSource _cancellationTokenSource = new();
     private readonly object _configSync = new();
@@ -65,6 +58,7 @@ public sealed class WatchlistHostedService : IHostedService, IDisposable
         _libraryManager = libraryManager;
         _watchlistService = watchlistService;
         _logger = logger;
+        _queue = new WatchlistWorkQueue(logger);
     }
 
     /// <inheritdoc />
@@ -75,7 +69,7 @@ public sealed class WatchlistHostedService : IHostedService, IDisposable
         // Queue the startup scan before subscribing so events that arrive
         // after startup wait behind the baseline instead of racing it.
         // Events from before the plugin started are covered by the scan.
-        _channel.Writer.TryWrite(WorkItem.Startup);
+        _queue.TryEnqueue(WatchlistWorkItem.Startup(StartupDelay));
 
         _userDataManager.UserDataSaved += OnUserDataSaved;
         _subscribedUserData = true;
@@ -123,7 +117,7 @@ public sealed class WatchlistHostedService : IHostedService, IDisposable
         // Drain queued work before cancelling so tracked completions are not
         // lost when reconciliation is disabled. Fall back to cancellation if
         // the drain takes too long.
-        _channel.Writer.TryComplete();
+        _queue.Complete();
         if (_worker is not null)
         {
             try
@@ -224,7 +218,7 @@ public sealed class WatchlistHostedService : IHostedService, IDisposable
 
         // Stop the worker even when the host disposes without stopping first.
         // There is nothing to await here; StopAsync still owns the drain.
-        _channel.Writer.TryComplete();
+        _queue.Complete();
         try
         {
             _cancellationTokenSource.Cancel();
@@ -310,8 +304,17 @@ public sealed class WatchlistHostedService : IHostedService, IDisposable
                 {
                     seriesId = episode.FindSeriesId();
                 }
-                catch
+                catch (OperationCanceledException)
                 {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(
+                        ex,
+                        "Watchlist: could not resolve the series of episode '{EpisodeName}' ({EpisodeId}).",
+                        episode.Name,
+                        episode.Id);
                     seriesId = Guid.Empty;
                 }
             }
@@ -323,8 +326,17 @@ public sealed class WatchlistHostedService : IHostedService, IDisposable
                 {
                     seasonId = episode.FindSeasonId();
                 }
-                catch
+                catch (OperationCanceledException)
                 {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(
+                        ex,
+                        "Watchlist: could not resolve the season of episode '{EpisodeName}' ({EpisodeId}).",
+                        episode.Name,
+                        episode.Id);
                     seasonId = Guid.Empty;
                 }
             }
@@ -340,10 +352,19 @@ public sealed class WatchlistHostedService : IHostedService, IDisposable
             eventArgs.UserData.Played,
             eventArgs.SaveReason);
 
-        if (!_channel.Writer.TryWrite(new WorkItem(change, TimeSpan.Zero, ScanKind.None)))
+        var workItem = new WatchlistWorkItem(
+            change,
+            TimeSpan.Zero,
+            WatchlistWorkKind.None,
+            $"user {eventArgs.UserId} item {eventArgs.Item.Id}");
+
+        if (!_queue.TryEnqueue(workItem))
         {
-            // TryWrite only fails once the writer is completed during shutdown.
-            _logger.LogDebug("Watchlist: shutting down; dropping an event.");
+            // The queue counts and logs drops; keep per-event detail at debug.
+            _logger.LogDebug(
+                "Watchlist: event for user {UserId} item {ItemId} was not queued.",
+                eventArgs.UserId,
+                eventArgs.Item.Id);
         }
     }
 
@@ -351,7 +372,7 @@ public sealed class WatchlistHostedService : IHostedService, IDisposable
     {
         // Rebuild the observations under the new completion rules. The service
         // also clears them when the options signature changes.
-        _channel.Writer.TryWrite(WorkItem.Reinitialize);
+        _queue.TryEnqueue(WatchlistWorkItem.Reinitialize(ReinitializeDelay));
     }
 
     private void OnLibraryItemChanged(object? sender, ItemChangeEventArgs eventArgs)
@@ -364,7 +385,7 @@ public sealed class WatchlistHostedService : IHostedService, IDisposable
         if (eventArgs.Item is Episode or Series or Season or Movie)
         {
             Volatile.Write(ref _lastLibraryChangeTicks, DateTime.UtcNow.Ticks);
-            _channel.Writer.TryWrite(WorkItem.LibraryChanged);
+            _queue.TryEnqueue(WatchlistWorkItem.LibraryChanged(LibraryChangedDelay));
         }
     }
 
@@ -372,7 +393,7 @@ public sealed class WatchlistHostedService : IHostedService, IDisposable
     {
         try
         {
-            await foreach (var first in _channel.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+            await foreach (var first in _queue.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
             {
                 try
                 {
@@ -385,8 +406,8 @@ public sealed class WatchlistHostedService : IHostedService, IDisposable
                     // rating follows it. Grouping episode events per series
                     // happens inside the service through the single batched
                     // call.
-                    var batch = new List<WorkItem> { first };
-                    while (_channel.Reader.TryRead(out var extra))
+                    var batch = new List<WatchlistWorkItem> { first };
+                    while (_queue.Reader.TryRead(out var extra))
                     {
                         batch.Add(extra);
                     }
@@ -405,7 +426,7 @@ public sealed class WatchlistHostedService : IHostedService, IDisposable
                     {
                         if (item.Change is null)
                         {
-                            if (item.ScanKind == ScanKind.LibraryChanged)
+                            if (item.Kind == WatchlistWorkKind.LibraryChanged)
                             {
                                 hasLibraryScan = true;
                             }
@@ -596,22 +617,5 @@ public sealed class WatchlistHostedService : IHostedService, IDisposable
     private static TimeSpan Max(TimeSpan first, TimeSpan second)
     {
         return first >= second ? first : second;
-    }
-
-    private enum ScanKind
-    {
-        None = 0,
-        LibraryChanged = 1,
-        Reinitialize = 2,
-        Startup = 3
-    }
-
-    private readonly record struct WorkItem(UserDataChange? Change, TimeSpan Delay, ScanKind ScanKind)
-    {
-        public static WorkItem Startup => new(null, StartupDelay, ScanKind.Startup);
-
-        public static WorkItem Reinitialize => new(null, ReinitializeDelay, ScanKind.Reinitialize);
-
-        public static WorkItem LibraryChanged => new(null, LibraryChangedDelay, ScanKind.LibraryChanged);
     }
 }
