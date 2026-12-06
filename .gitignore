@@ -21,3 +21,6 @@ Thumbs.db
 
 # Local test data
 .jellyfin-test/
+
+# Agent/planning artifacts
+.opencode/
