@@ -249,4 +249,25 @@ public sealed class AiringGuardTests
     {
         Assert.Equal(expected, AiringGuard.IsSeriesActiveForReset(status));
     }
+
+    [Fact]
+    public void CheckOrUnknown_Exception_FailsClosedAndReportsError()
+    {
+        Exception? reported = null;
+
+        var result = AiringGuard.CheckOrUnknown(
+            () => throw new IOException("lookup failed"),
+            ex => reported = ex);
+
+        Assert.True(result.IsAiring);
+        Assert.True(result.IsUnknown);
+        Assert.IsType<IOException>(reported);
+    }
+
+    [Fact]
+    public void CheckOrUnknown_Cancellation_IsRethrown()
+    {
+        Assert.Throws<OperationCanceledException>(
+            () => AiringGuard.CheckOrUnknown(() => throw new OperationCanceledException()));
+    }
 }

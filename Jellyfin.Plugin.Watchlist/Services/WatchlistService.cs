@@ -1,5 +1,6 @@
 using Jellyfin.Data.Enums;
 using Jellyfin.Database.Implementations.Entities;
+using Jellyfin.Plugin.Watchlist.Configuration;
 using Jellyfin.Plugin.Watchlist.Logic;
 using Jellyfin.Plugin.Watchlist.Models;
 using MediaBrowser.Controller.Dto;
@@ -73,7 +74,7 @@ public sealed class WatchlistService : IDisposable
                 return;
             }
 
-            var options = WatchlistOptions.From(config);
+            var options = BuildOptions(config);
             _stateStore.EnsureOptions(options.Signature);
 
             var users = _userManager.GetUsers().ToList();
@@ -109,6 +110,10 @@ public sealed class WatchlistService : IDisposable
                     }
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (OperationCanceledException)
                 {
                     throw;
                 }
@@ -172,10 +177,11 @@ public sealed class WatchlistService : IDisposable
             var config = Plugin.Instance?.Configuration;
             if (config is null)
             {
+                _logger.LogWarning("Watchlist: plugin configuration is unavailable; skipping user data change handling.");
                 return;
             }
 
-            var options = WatchlistOptions.From(config);
+            var options = BuildOptions(config);
             _stateStore.EnsureOptions(options.Signature);
 
             // Collapse episode events to the latest one per series+season:
@@ -241,6 +247,10 @@ public sealed class WatchlistService : IDisposable
                     }
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (OperationCanceledException)
                 {
                     throw;
                 }
@@ -344,11 +354,14 @@ public sealed class WatchlistService : IDisposable
                         continue;
                     }
 
-                    if (Unfavorite(user, movie))
+                    if (!Unfavorite(user, movie))
                     {
-                        removed++;
+                        // Keep the baseline so a later event or scan retries.
+                        // A tombstone is only valid when the favorite was actually removed.
+                        continue;
                     }
 
+                    removed++;
                     _stateStore.RemoveMovie(user.Id, movie.Id);
                     _stateStore.SetRemoved(user.Id, movie.Id, nameof(WatchlistItemKind.Movie));
                 }
@@ -360,6 +373,10 @@ public sealed class WatchlistService : IDisposable
                 }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (OperationCanceledException)
             {
                 throw;
             }
@@ -437,11 +454,14 @@ public sealed class WatchlistService : IDisposable
                         continue;
                     }
 
-                    if (Unfavorite(user, season))
+                    if (!Unfavorite(user, season))
                     {
-                        removed++;
+                        // Keep the baseline so a later event or scan retries.
+                        // A tombstone is only valid when the favorite was actually removed.
+                        continue;
                     }
 
+                    removed++;
                     _stateStore.RemoveSeason(user.Id, season.Id);
                     _stateStore.SetRemoved(user.Id, season.Id, nameof(WatchlistItemKind.Season));
                 }
@@ -455,6 +475,10 @@ public sealed class WatchlistService : IDisposable
                 }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (OperationCanceledException)
             {
                 throw;
             }
@@ -534,11 +558,14 @@ public sealed class WatchlistService : IDisposable
                         continue;
                     }
 
-                    if (Unfavorite(user, show))
+                    if (!Unfavorite(user, show))
                     {
-                        removed++;
+                        // Keep the baseline so a later event or scan retries.
+                        // A tombstone is only valid when the favorite was actually removed.
+                        continue;
                     }
 
+                    removed++;
                     _stateStore.RemoveSeries(user.Id, show.Id);
                     _stateStore.SetRemoved(user.Id, show.Id, nameof(WatchlistItemKind.Series));
                 }
@@ -551,6 +578,10 @@ public sealed class WatchlistService : IDisposable
                 }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (OperationCanceledException)
             {
                 throw;
             }
@@ -571,6 +602,15 @@ public sealed class WatchlistService : IDisposable
             allSeasons.Select(season => season.Id).ToHashSet());
 
         PruneDeletedTombstones(user);
+
+        var expiredTombstones = _stateStore.PruneExpiredTombstones(user.Id, DateTime.UtcNow);
+        if (expiredTombstones > 0)
+        {
+            _logger.LogInformation(
+                "Watchlist: pruned {TombstoneCount} expired removal tombstone(s) for user '{UserName}'.",
+                expiredTombstones,
+                user.Username);
+        }
 
         return removed;
     }
@@ -736,11 +776,11 @@ public sealed class WatchlistService : IDisposable
             return false;
         }
 
-        if (Unfavorite(user, movie, isKnownFavorite: true))
+        if (!Unfavorite(user, movie, isKnownFavorite: true))
         {
-            _stateStore.RemoveMovie(user.Id, movie.Id);
-            _stateStore.SetRemoved(user.Id, movie.Id, nameof(WatchlistItemKind.Movie));
-            return true;
+            // Keep the baseline so a later event or scan retries. Do not create
+            // a removal tombstone for a favorite that was not actually removed.
+            return false;
         }
 
         _stateStore.RemoveMovie(user.Id, movie.Id);
@@ -852,11 +892,11 @@ public sealed class WatchlistService : IDisposable
             return false;
         }
 
-        if (Unfavorite(user, series, isKnownFavorite: true))
+        if (!Unfavorite(user, series, isKnownFavorite: true))
         {
-            _stateStore.RemoveSeries(user.Id, series.Id);
-            _stateStore.SetRemoved(user.Id, series.Id, nameof(WatchlistItemKind.Series));
-            return true;
+            // Keep the baseline so a later event or scan retries. Do not create
+            // a removal tombstone for a favorite that was not actually removed.
+            return false;
         }
 
         _stateStore.RemoveSeries(user.Id, series.Id);
@@ -972,11 +1012,11 @@ public sealed class WatchlistService : IDisposable
             return false;
         }
 
-        if (Unfavorite(user, season, isKnownFavorite: true))
+        if (!Unfavorite(user, season, isKnownFavorite: true))
         {
-            _stateStore.RemoveSeason(user.Id, season.Id);
-            _stateStore.SetRemoved(user.Id, season.Id, nameof(WatchlistItemKind.Season));
-            return true;
+            // Keep the baseline so a later event or scan retries. Do not create
+            // a removal tombstone for a favorite that was not actually removed.
+            return false;
         }
 
         _stateStore.RemoveSeason(user.Id, season.Id);
@@ -1121,11 +1161,11 @@ public sealed class WatchlistService : IDisposable
             return dirty;
         }
 
-        if (Unfavorite(user, series, isKnownFavorite: true))
+        if (!Unfavorite(user, series, isKnownFavorite: true))
         {
-            _stateStore.RemoveSeries(user.Id, series.Id);
-            _stateStore.SetRemoved(user.Id, series.Id, nameof(WatchlistItemKind.Series));
-            return true;
+            // Keep the baseline so a later event or scan retries. Do not create
+            // a removal tombstone for a favorite that was not actually removed.
+            return dirty;
         }
 
         _stateStore.RemoveSeries(user.Id, series.Id);
@@ -1195,11 +1235,11 @@ public sealed class WatchlistService : IDisposable
             return false;
         }
 
-        if (Unfavorite(user, season, isKnownFavorite: true))
+        if (!Unfavorite(user, season, isKnownFavorite: true))
         {
-            _stateStore.RemoveSeason(user.Id, season.Id);
-            _stateStore.SetRemoved(user.Id, season.Id, nameof(WatchlistItemKind.Season));
-            return true;
+            // Keep the baseline so a later event or scan retries. Do not create
+            // a removal tombstone for a favorite that was not actually removed.
+            return false;
         }
 
         _stateStore.RemoveSeason(user.Id, season.Id);
@@ -1213,8 +1253,17 @@ public sealed class WatchlistService : IDisposable
         {
             return episode.FindSeriesId();
         }
-        catch
+        catch (OperationCanceledException)
         {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(
+                ex,
+                "Watchlist: could not resolve the series of episode '{EpisodeName}' ({EpisodeId}).",
+                episode.Name,
+                episode.Id);
             return Guid.Empty;
         }
     }
@@ -1225,8 +1274,17 @@ public sealed class WatchlistService : IDisposable
         {
             return episode.FindSeasonId();
         }
-        catch
+        catch (OperationCanceledException)
         {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(
+                ex,
+                "Watchlist: could not resolve the season of episode '{EpisodeName}' ({EpisodeId}).",
+                episode.Name,
+                episode.Id);
             return Guid.Empty;
         }
     }
@@ -1241,9 +1299,17 @@ public sealed class WatchlistService : IDisposable
                 .OfType<Episode>()
                 .ToList();
         }
-        catch
+        catch (OperationCanceledException)
         {
-            episodes = [];
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(
+                ex,
+                "Watchlist: failed to read episodes for season '{SeasonName}'; treating it as incomplete.",
+                season.Name);
+            return new CompletionResult(false, 0, seasonNumber, string.Empty);
         }
 
         var present = episodes
@@ -1309,19 +1375,19 @@ public sealed class WatchlistService : IDisposable
             return AiringInfo.NotAiring;
         }
 
-        try
-        {
-            var episodes = series
-                .GetEpisodes(user, new DtoOptions(false), shouldIncludeMissingEpisodes: true)
-                .OfType<Episode>()
-                .ToList();
-            return AiringGuard.CheckSeriesAiring(BuildAiringSnapshots(episodes), options, DateTime.UtcNow);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogDebug(ex, "Watchlist: failed to check airing state for series '{SeriesName}'.", series.Name);
-            return AiringInfo.NotAiring;
-        }
+        return AiringGuard.CheckOrUnknown(
+            () =>
+            {
+                var episodes = series
+                    .GetEpisodes(user, new DtoOptions(false), shouldIncludeMissingEpisodes: true)
+                    .OfType<Episode>()
+                    .ToList();
+                return AiringGuard.CheckSeriesAiring(BuildAiringSnapshots(episodes), options, DateTime.UtcNow);
+            },
+            ex => _logger.LogWarning(
+                ex,
+                "Watchlist: failed to check airing state for series '{SeriesName}'; keeping it because it may still be airing.",
+                series.Name));
     }
 
     /// <summary>
@@ -1331,19 +1397,19 @@ public sealed class WatchlistService : IDisposable
     private AiringInfo GetSeriesFutureAiring(User user, Series series, WatchlistOptions options)
     {
         var resetOptions = options with { Mode = CompletionMode.EndedAndFullyWatched };
-        try
-        {
-            var episodes = series
-                .GetEpisodes(user, new DtoOptions(false), shouldIncludeMissingEpisodes: true)
-                .OfType<Episode>()
-                .ToList();
-            return AiringGuard.CheckSeriesAiring(BuildAiringSnapshots(episodes), resetOptions, DateTime.UtcNow);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogDebug(ex, "Watchlist: failed to check future episodes for series '{SeriesName}'.", series.Name);
-            return AiringInfo.NotAiring;
-        }
+        return AiringGuard.CheckOrUnknown(
+            () =>
+            {
+                var episodes = series
+                    .GetEpisodes(user, new DtoOptions(false), shouldIncludeMissingEpisodes: true)
+                    .OfType<Episode>()
+                    .ToList();
+                return AiringGuard.CheckSeriesAiring(BuildAiringSnapshots(episodes), resetOptions, DateTime.UtcNow);
+            },
+            ex => _logger.LogWarning(
+                ex,
+                "Watchlist: failed to check future episodes for series '{SeriesName}'; keeping progress to avoid resetting a show that may still air.",
+                series.Name));
     }
 
     /// <summary>
@@ -1351,23 +1417,23 @@ public sealed class WatchlistService : IDisposable
     /// </summary>
     private AiringInfo GetSeasonAiring(User user, Season season, WatchlistOptions options)
     {
-        try
-        {
-            var episodes = season
-                .GetEpisodes(user, new DtoOptions(false), shouldIncludeMissingEpisodes: true)
-                .OfType<Episode>()
-                .ToList();
-            return AiringGuard.CheckSeasonAiring(
-                BuildAiringSnapshots(episodes),
-                season.IndexNumber ?? 1,
-                options,
-                DateTime.UtcNow);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogDebug(ex, "Watchlist: failed to check airing state for season '{SeasonName}'.", season.Name);
-            return AiringInfo.NotAiring;
-        }
+        return AiringGuard.CheckOrUnknown(
+            () =>
+            {
+                var episodes = season
+                    .GetEpisodes(user, new DtoOptions(false), shouldIncludeMissingEpisodes: true)
+                    .OfType<Episode>()
+                    .ToList();
+                return AiringGuard.CheckSeasonAiring(
+                    BuildAiringSnapshots(episodes),
+                    season.IndexNumber ?? 1,
+                    options,
+                    DateTime.UtcNow);
+            },
+            ex => _logger.LogWarning(
+                ex,
+                "Watchlist: failed to check airing state for season '{SeasonName}'; keeping it because it may still be airing.",
+                season.Name));
     }
 
     /// <summary>
@@ -1375,28 +1441,25 @@ public sealed class WatchlistService : IDisposable
     /// </summary>
     private AiringInfo GetSeasonAiring(User user, Series series, int seasonNumber, WatchlistOptions options)
     {
-        try
-        {
-            var episodes = series
-                .GetEpisodes(user, new DtoOptions(false), shouldIncludeMissingEpisodes: true)
-                .OfType<Episode>()
-                .Where(e => (e.ParentIndexNumber ?? 1) == seasonNumber)
-                .ToList();
-            return AiringGuard.CheckSeasonAiring(
-                BuildAiringSnapshots(episodes),
-                seasonNumber,
-                options,
-                DateTime.UtcNow);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogDebug(
+        return AiringGuard.CheckOrUnknown(
+            () =>
+            {
+                var episodes = series
+                    .GetEpisodes(user, new DtoOptions(false), shouldIncludeMissingEpisodes: true)
+                    .OfType<Episode>()
+                    .Where(e => (e.ParentIndexNumber ?? 1) == seasonNumber)
+                    .ToList();
+                return AiringGuard.CheckSeasonAiring(
+                    BuildAiringSnapshots(episodes),
+                    seasonNumber,
+                    options,
+                    DateTime.UtcNow);
+            },
+            ex => _logger.LogWarning(
                 ex,
-                "Watchlist: failed to check airing state for season {SeasonNumber} of series '{SeriesName}'.",
+                "Watchlist: failed to check airing state for season {SeasonNumber} of series '{SeriesName}'; keeping it because it may still be airing.",
                 seasonNumber,
-                series.Name);
-            return AiringInfo.NotAiring;
-        }
+                series.Name));
     }
 
     /// <summary>
@@ -1416,6 +1479,15 @@ public sealed class WatchlistService : IDisposable
 
     private void LogAiringKept(User user, BaseItem item, AiringInfo airing)
     {
+        if (airing.IsUnknown)
+        {
+            _logger.LogWarning(
+                "Watchlist: could not verify the airing state of '{ItemName}' for user '{UserName}'; keeping it in Favorites.",
+                item.Name,
+                user.Username);
+            return;
+        }
+
         if (airing.NextPremiere.HasValue)
         {
             _logger.LogInformation(
@@ -1435,6 +1507,16 @@ public sealed class WatchlistService : IDisposable
 
     private void LogDryRunButAiring(User user, BaseItem item, AiringInfo airing)
     {
+        if (airing.IsUnknown)
+        {
+            _logger.LogWarning(
+                "Watchlist dry run: could not verify whether {ItemType} '{ItemName}' for user '{UserName}' is still airing; not counting it as removable.",
+                item.GetType().Name,
+                item.Name,
+                user.Username);
+            return;
+        }
+
         if (airing.NextPremiere.HasValue)
         {
             _logger.LogInformation(
@@ -1452,7 +1534,9 @@ public sealed class WatchlistService : IDisposable
                 item.Name,
                 user.Username);
         }
-    }    private CompletionResult EvaluateSeason(User user, Series series, int seasonNumber, WatchlistOptions options)
+    }
+
+    private CompletionResult EvaluateSeason(User user, Series series, int seasonNumber, WatchlistOptions options)
     {
         // Episodes for one season within a series scope.
         var includeMissing = options.Mode == CompletionMode.LatestSeasonWatched;
@@ -1464,9 +1548,18 @@ public sealed class WatchlistService : IDisposable
                 .Where(e => (e.ParentIndexNumber ?? 1) == seasonNumber)
                 .ToList();
         }
-        catch
+        catch (OperationCanceledException)
         {
-            episodes = [];
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(
+                ex,
+                "Watchlist: failed to read episodes for season {SeasonNumber} of series '{SeriesName}'; treating it as incomplete.",
+                seasonNumber,
+                series.Name);
+            return new CompletionResult(false, 0, seasonNumber, string.Empty);
         }
 
         var present = episodes
@@ -1547,10 +1640,14 @@ public sealed class WatchlistService : IDisposable
         var config = Plugin.Instance?.Configuration;
         if (config is null)
         {
-            return true;
+            _logger.LogWarning(
+                "Watchlist: plugin configuration is unavailable; skipping removal of '{ItemName}' for user '{UserName}'.",
+                item.Name,
+                user.Username);
+            return false;
         }
 
-        var fresh = WatchlistOptions.From(config);
+        var fresh = BuildOptions(config);
         if (fresh.DryRun != options.DryRun
             || fresh.AutoRemoveMovies != options.AutoRemoveMovies
             || fresh.AutoRemoveSeries != options.AutoRemoveSeries
@@ -1583,10 +1680,12 @@ public sealed class WatchlistService : IDisposable
         var config = Plugin.Instance?.Configuration;
         if (config is null)
         {
-            return true;
+            _logger.LogWarning("Watchlist: plugin configuration became unavailable during scan; stopping scan without further changes.");
+            aborted = true;
+            return false;
         }
 
-        var fresh = WatchlistOptions.From(config);
+        var fresh = BuildOptions(config);
         if (!string.Equals(fresh.Signature, options.Signature, StringComparison.Ordinal))
         {
             _logger.LogInformation("Watchlist: completion options changed during scan; stopping scan.");
@@ -1604,6 +1703,13 @@ public sealed class WatchlistService : IDisposable
 
         options = fresh;
         return true;
+    }
+
+    private WatchlistOptions BuildOptions(PluginConfiguration config)
+    {
+        return WatchlistOptions.From(
+            config,
+            message => _logger.LogWarning("{WatchlistWarning}", message));
     }
 
     private bool Unfavorite(User user, BaseItem item, bool isKnownFavorite = false)
@@ -1667,6 +1773,10 @@ public sealed class WatchlistService : IDisposable
                 {
                     return IsFavoriteInLibrary(user, item.Id);
                 }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
                 catch (Exception ex)
                 {
                     _logger.LogDebug(
@@ -1697,6 +1807,10 @@ public sealed class WatchlistService : IDisposable
             });
 
             return favorites.Count > 0;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -1745,9 +1859,16 @@ public sealed class WatchlistService : IDisposable
         {
             _stateStore.PruneRemovedForMissingItems(user.Id, id => _libraryManager.GetItemById(id) is not null);
         }
-        catch
+        catch (OperationCanceledException)
         {
-            // Best effort; a failed lookup must not fail the scan.
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(
+                ex,
+                "Watchlist: failed to prune tombstones for deleted items for user '{UserName}'; keeping them for the next scan.",
+                user.Username);
         }
     }
 
@@ -1790,6 +1911,10 @@ public sealed class WatchlistService : IDisposable
                 movie.Name,
                 user.Username);
             return true;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -1863,6 +1988,10 @@ public sealed class WatchlistService : IDisposable
                 season.Name,
                 user.Username);
             return true;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -1943,6 +2072,10 @@ public sealed class WatchlistService : IDisposable
                 user.Username);
             return true;
         }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Watchlist: failed to reset series '{SeriesName}' for user '{UserName}'; will retry.", series.Name, user.Username);
@@ -1998,6 +2131,10 @@ public sealed class WatchlistService : IDisposable
                 movie.Name,
                 user.Username);
             return true;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -2076,6 +2213,10 @@ public sealed class WatchlistService : IDisposable
                 season.Name,
                 user.Username);
             return true;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -2157,6 +2298,10 @@ public sealed class WatchlistService : IDisposable
                 user.Username);
             return true;
         }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Watchlist: failed to reset series '{SeriesName}' for user '{UserName}'; will retry.", series.Name, user.Username);
@@ -2193,11 +2338,23 @@ public sealed class WatchlistService : IDisposable
                 return;
             }
 
-            data.Played = false;
-            data.PlayCount = 0;
-            data.PlaybackPositionTicks = 0;
-            data.LastPlayedDate = null;
-            _userDataManager.SaveUserData(user, item, data, UserDataSaveReason.TogglePlayed, CancellationToken.None);
+            // Targeted update: the user data manager re-reads the current row
+            // and applies only these fields. Saving a stale full snapshot here
+            // would overwrite concurrent rating/favorite/progress changes.
+            _userDataManager.SaveUserData(
+                user,
+                item,
+                new UpdateUserItemDataDto
+                {
+                    Played = false,
+                    PlayCount = 0,
+                    PlaybackPositionTicks = 0
+                },
+                UserDataSaveReason.TogglePlayed);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -2223,8 +2380,16 @@ public sealed class WatchlistService : IDisposable
                     series = _libraryManager.GetItemById(seriesId) as Series;
                 }
             }
-            catch
+            catch (OperationCanceledException)
             {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(
+                    ex,
+                    "Watchlist: could not resolve the series of season '{SeasonName}' after a reset.",
+                    season.Name);
                 series = null;
             }
 
@@ -2239,6 +2404,10 @@ public sealed class WatchlistService : IDisposable
                 var post = EvaluateSeries(user, series, options);
                 _stateStore.SetSeriesObservation(user.Id, series.Id, ToObservation(post));
             }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -2255,8 +2424,16 @@ public sealed class WatchlistService : IDisposable
             {
                 seasons = series.GetSeasons(user, new DtoOptions(false)).OfType<Season>().ToList();
             }
-            catch
+            catch (OperationCanceledException)
             {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(
+                    ex,
+                    "Watchlist: failed to read seasons of series '{SeriesName}' after a reset.",
+                    series.Name);
                 return;
             }
 
@@ -2273,10 +2450,23 @@ public sealed class WatchlistService : IDisposable
                     var post = EvaluateSeason(user, season, options);
                     _stateStore.SetSeasonObservation(user.Id, season.Id, ToSeasonObservation(post));
                 }
-                catch
+                catch (OperationCanceledException)
                 {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(
+                        ex,
+                        "Watchlist: failed to recompute season '{SeasonName}' after resetting series '{SeriesName}'.",
+                        season.Name,
+                        series.Name);
                 }
             }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch (Exception ex)
         {

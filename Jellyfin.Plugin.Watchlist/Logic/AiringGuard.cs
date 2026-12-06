@@ -10,12 +10,19 @@ namespace Jellyfin.Plugin.Watchlist.Logic;
 /// </summary>
 /// <param name="IsAiring">Whether the unit has known future episodes.</param>
 /// <param name="NextPremiere">The earliest known future premiere, if any.</param>
-public sealed record AiringInfo(bool IsAiring, DateTime? NextPremiere)
+/// <param name="IsUnknown">Whether the airing state could not be determined.</param>
+public sealed record AiringInfo(bool IsAiring, DateTime? NextPremiere, bool IsUnknown = false)
 {
     /// <summary>
     /// Gets a shared not-airing result.
     /// </summary>
     public static AiringInfo NotAiring { get; } = new(false, null);
+
+    /// <summary>
+    /// Gets a fail-closed result used when the airing state cannot be read.
+    /// Callers must keep the item instead of risking removal or a rewatch reset.
+    /// </summary>
+    public static AiringInfo Unknown { get; } = new(true, null, IsUnknown: true);
 }
 
 /// <summary>
@@ -111,6 +118,32 @@ public static class AiringGuard
     {
         return status == MediaBrowser.Model.Entities.SeriesStatus.Continuing
             || status == MediaBrowser.Model.Entities.SeriesStatus.Unreleased;
+    }
+
+    /// <summary>
+    /// Runs an airing check and fails closed when episode data cannot be read.
+    /// Cancellation is always propagated.
+    /// </summary>
+    /// <param name="check">The airing check to run.</param>
+    /// <param name="onError">Optional error callback for diagnostics.</param>
+    /// <returns>The airing result, or <see cref="AiringInfo.Unknown"/> when the check throws.</returns>
+    public static AiringInfo CheckOrUnknown(Func<AiringInfo> check, Action<Exception>? onError = null)
+    {
+        ArgumentNullException.ThrowIfNull(check);
+
+        try
+        {
+            return check();
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            onError?.Invoke(ex);
+            return AiringInfo.Unknown;
+        }
     }
 
     private static AiringInfo FirstFuture(
