@@ -25,6 +25,31 @@ public sealed class WatchlistOptionsTests
         Assert.Equal(CompletionMode.EndedAndFullyWatched, options.Mode);
     }
 
+    [Fact]
+    public void From_InvalidCompletionMode_ReportsWarning()
+    {
+        var config = new PluginConfiguration { CompletionMode = "SomethingElse" };
+        string? warning = null;
+
+        var options = WatchlistOptions.From(config, message => warning = message);
+
+        Assert.Equal(CompletionMode.EndedAndFullyWatched, options.Mode);
+        Assert.NotNull(warning);
+        Assert.Contains("SomethingElse", warning, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void From_ValidCompletionMode_DoesNotWarn()
+    {
+        var config = new PluginConfiguration { CompletionMode = "CaughtUp" };
+        string? warning = null;
+
+        var options = WatchlistOptions.From(config, message => warning = message);
+
+        Assert.Equal(CompletionMode.CaughtUp, options.Mode);
+        Assert.Null(warning);
+    }
+
     [Theory]
     [InlineData("3")]
     [InlineData("99")]

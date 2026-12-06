@@ -33,15 +33,23 @@ public sealed record WatchlistOptions(
     /// Creates normalized options from the plugin configuration.
     /// </summary>
     /// <param name="config">The plugin configuration.</param>
+    /// <param name="onWarning">Optional callback invoked when a stored value is invalid.</param>
     /// <returns>The normalized options.</returns>
-    public static WatchlistOptions From(PluginConfiguration config)
+    public static WatchlistOptions From(PluginConfiguration config, Action<string>? onWarning = null)
     {
         ArgumentNullException.ThrowIfNull(config);
 
-        var mode = Enum.TryParse<CompletionMode>(config.CompletionMode, ignoreCase: true, out var parsed)
-            && Enum.IsDefined(typeof(CompletionMode), parsed)
-            ? parsed
-            : CompletionMode.EndedAndFullyWatched;
+        var mode = CompletionMode.EndedAndFullyWatched;
+        if (!Enum.TryParse<CompletionMode>(config.CompletionMode, ignoreCase: true, out var parsed)
+            || !Enum.IsDefined(typeof(CompletionMode), parsed))
+        {
+            onWarning?.Invoke(
+                $"Watchlist: invalid completion mode '{config.CompletionMode}'; using {CompletionMode.EndedAndFullyWatched}.");
+        }
+        else
+        {
+            mode = parsed;
+        }
 
         return new WatchlistOptions(
             mode,

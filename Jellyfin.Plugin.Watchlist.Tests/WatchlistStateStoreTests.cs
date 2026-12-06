@@ -1,5 +1,6 @@
 using Jellyfin.Plugin.Watchlist.Logic;
 using Jellyfin.Plugin.Watchlist.Services;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Jellyfin.Plugin.Watchlist.Tests;
@@ -303,6 +304,124 @@ public sealed class WatchlistStateStoreTests : IDisposable
         var backups = Directory.GetFiles(dir, "state.json.corrupt-*");
         Assert.Single(backups);
         Assert.Equal(corrupt, File.ReadAllText(backups[0]));
+    }
+
+    [Fact]
+    public void Save_WhenTargetIsDirectory_ReturnsFalseAndCleansTempFile()
+    {
+        var userId = Guid.NewGuid();
+        var movieId = Guid.NewGuid();
+        var dir = Path.Combine(_root, "watchlist");
+        Directory.CreateDirectory(Path.Combine(dir, "state.json"));
+
+        var store = CreateStore();
+        store.SetMoviePlayed(userId, movieId, true);
+
+        var saved = store.Save();
+
+        Assert.False(saved);
+        Assert.False(File.Exists(Path.Combine(dir, "state.json.tmp")));
+        Assert.True(store.GetMoviePlayed(userId, movieId));
+    }
+
+    [Fact]
+    public void Save_WhenTargetIsDirectory_LogsFailure()
+    {
+        var dir = Path.Combine(_root, "watchlist");
+        Directory.CreateDirectory(Path.Combine(dir, "state.json"));
+        var logger = new RecordingLogger<WatchlistStateStore>();
+        var store = new WatchlistStateStore(_root, logger);
+
+        var saved = store.Save();
+
+        Assert.False(saved);
+        Assert.Contains(
+            logger.Messages,
+            message => message.Contains("failed to save state", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public void Save_OnWritablePath_ReturnsTrue()
+    {
+        var store = CreateStore();
+        store.EnsureOptions("A");
+
+        Assert.True(store.Save());
+        Assert.True(File.Exists(Path.Combine(_root, "watchlist", "state.json")));
+    }
+
+    [Fact]
+    public void PruneExpiredTombstones_RemovesOldButKeepsRecentAndPendingReset()
+    {
+        var userId = Guid.NewGuid();
+        var oldId = Guid.NewGuid();
+        var recentId = Guid.NewGuid();
+        var pendingId = Guid.NewGuid();
+        var userKey = userId.ToString("N");
+        var recent = DateTime.UtcNow.AddDays(-1).ToString("O", System.Globalization.CultureInfo.InvariantCulture);
+
+        Directory.CreateDirectory(Path.Combine(_root, "watchlist"));
+        File.WriteAllText(
+            Path.Combine(_root, "watchlist", "state.json"),
+            $$"""
+            {
+              "SchemaVersion": 2,
+              "OptionsSignature": "A",
+              "Users": {
+                "{{userKey}}": {
+                  "Removed": {
+                    "{{oldId:N}}": {
+                      "Kind": "Movie",
+                      "RemovedAt": "2020-01-01T00:00:00Z",
+                      "PendingReset": false
+                    },
+                    "{{recentId:N}}": {
+                      "Kind": "Series",
+                      "RemovedAt": "{{recent}}",
+                      "PendingReset": false
+                    },
+                    "{{pendingId:N}}": {
+                      "Kind": "Season",
+                      "RemovedAt": "2020-01-01T00:00:00Z",
+                      "PendingReset": true
+                    }
+                  }
+                }
+              }
+            }
+            """);
+
+        var store = CreateStore();
+        store.EnsureOptions("A");
+
+        var pruned = store.PruneExpiredTombstones(userId, DateTime.UtcNow);
+
+        Assert.Equal(1, pruned);
+        Assert.Null(store.GetRemoved(userId, oldId));
+        Assert.NotNull(store.GetRemoved(userId, recentId));
+        var pending = store.GetRemoved(userId, pendingId);
+        Assert.NotNull(pending);
+        Assert.True(pending.PendingReset);
+    }
+
+    private sealed class RecordingLogger<T> : ILogger<T>
+    {
+        public List<string> Messages { get; } = new();
+
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            Messages.Add(formatter(state, exception));
+        }
     }
 
     public void Dispose()

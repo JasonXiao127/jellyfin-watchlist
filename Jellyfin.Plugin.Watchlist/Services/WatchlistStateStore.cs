@@ -15,6 +15,7 @@ public sealed class WatchlistStateStore
 {
     private const int CurrentSchemaVersion = 2;
     private const int MinimumSupportedSchemaVersion = 1;
+    private static readonly TimeSpan RemovalTombstoneLifetime = TimeSpan.FromDays(90);
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -315,6 +316,40 @@ public sealed class WatchlistStateStore
     }
 
     /// <summary>
+    /// Removes tombstones older than the retention window. Pending resets are
+    /// never expired: they are retried until the reset succeeds or the item
+    /// leaves the library.
+    /// </summary>
+    /// <param name="userId">The user id.</param>
+    /// <param name="nowUtc">The current UTC time.</param>
+    /// <returns>The number of tombstones removed.</returns>
+    public int PruneExpiredTombstones(Guid userId, DateTime nowUtc)
+    {
+        lock (_sync)
+        {
+            var user = FindUserLocked(userId);
+            if (user is null || user.Removed.Count == 0)
+            {
+                return 0;
+            }
+
+            var cutoff = nowUtc - RemovalTombstoneLifetime;
+            var removed = 0;
+            foreach (var key in user.Removed.Keys.ToList())
+            {
+                var entry = user.Removed[key];
+                if (entry is not null && !entry.PendingReset && entry.RemovedAt < cutoff)
+                {
+                    user.Removed.Remove(key);
+                    removed++;
+                }
+            }
+
+            return removed;
+        }
+    }
+
+    /// <summary>
     /// Removes a movie observation.
     /// </summary>
     /// <param name="userId">The user id.</param>
@@ -504,11 +539,12 @@ public sealed class WatchlistStateStore
     /// <summary>
     /// Persists the current observations.
     /// </summary>
-    public void Save()
+    /// <returns><c>true</c> when the state was written; <c>false</c> when it remains only in memory.</returns>
+    public bool Save()
     {
         lock (_sync)
         {
-            SaveLocked();
+            return SaveLocked();
         }
     }
 
@@ -669,21 +705,67 @@ public sealed class WatchlistStateStore
         return user;
     }
 
-    private void SaveLocked()
+    private bool SaveLocked()
+    {
+        const int maxAttempts = 2;
+        var tempPath = _filePath + ".tmp";
+
+        for (var attempt = 1; attempt <= maxAttempts; attempt++)
+        {
+            try
+            {
+                var state = EnsureLoadedLocked();
+                state.SchemaVersion = CurrentSchemaVersion;
+                Directory.CreateDirectory(_directory);
+
+                File.WriteAllText(tempPath, JsonSerializer.Serialize(state, JsonOptions));
+                File.Move(tempPath, _filePath, overwrite: true);
+                return true;
+            }
+            catch (OperationCanceledException)
+            {
+                DeleteTempFile(tempPath);
+                throw;
+            }
+            catch (Exception ex) when (IsTransientSaveFailure(ex) && attempt < maxAttempts)
+            {
+                DeleteTempFile(tempPath);
+                _logger.LogWarning(
+                    ex,
+                    "Watchlist: transient failure saving state to {Path}; retrying once.",
+                    _filePath);
+            }
+            catch (Exception ex)
+            {
+                DeleteTempFile(tempPath);
+                _logger.LogError(
+                    ex,
+                    "Watchlist: failed to save state to {Path}; in-memory changes could not be persisted.",
+                    _filePath);
+                return false;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsTransientSaveFailure(Exception ex)
+    {
+        return ex is IOException or UnauthorizedAccessException or System.Security.SecurityException;
+    }
+
+    private void DeleteTempFile(string tempPath)
     {
         try
         {
-            var state = EnsureLoadedLocked();
-            state.SchemaVersion = CurrentSchemaVersion;
-            Directory.CreateDirectory(_directory);
-
-            var tempPath = _filePath + ".tmp";
-            File.WriteAllText(tempPath, JsonSerializer.Serialize(state, JsonOptions));
-            File.Move(tempPath, _filePath, overwrite: true);
+            if (File.Exists(tempPath))
+            {
+                File.Delete(tempPath);
+            }
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Watchlist: failed to save state to {Path}.", _filePath);
+            _logger.LogWarning(ex, "Watchlist: failed to delete temporary state file {Path}.", tempPath);
         }
     }
 }

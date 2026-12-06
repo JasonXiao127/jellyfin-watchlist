@@ -191,6 +191,13 @@
                 var pluginId = '8b2cb734-efac-4399-8a1e-fe20e368a24a';
                 var page = document.querySelector('#WatchlistConfigPage');
                 var form = document.querySelector('#WatchlistConfigForm');
+                var completionModes = ['EndedAndFullyWatched', 'CaughtUp', 'LatestSeasonWatched'];
+
+                function normalizeCompletionMode(value) {
+                    return completionModes.indexOf(value) === -1
+                        ? 'EndedAndFullyWatched'
+                        : value;
+                }
 
                 function getValue(id) {
                     return document.querySelector('#' + id).value;
@@ -204,7 +211,7 @@
                     Dashboard.showLoadingMsg();
                     ApiClient.getPluginConfiguration(pluginId).then(function (config) {
                         document.querySelector('#CompletionMode').value =
-                            config.CompletionMode || 'EndedAndFullyWatched';
+                            normalizeCompletionMode(config.CompletionMode);
                         document.querySelector('#AutoRemoveMovies').checked =
                             config.AutoRemoveMovies !== false;
                         document.querySelector('#AutoRemoveSeries').checked =
@@ -234,7 +241,7 @@
                 form.addEventListener('submit', function (e) {
                     Dashboard.showLoadingMsg();
                     ApiClient.getPluginConfiguration(pluginId).then(function (config) {
-                        config.CompletionMode = getValue('CompletionMode');
+                        config.CompletionMode = normalizeCompletionMode(getValue('CompletionMode'));
                         config.AutoRemoveMovies = getChecked('AutoRemoveMovies');
                         config.AutoRemoveSeries = getChecked('AutoRemoveSeries');
                         config.AutoRemoveSeasons = getChecked('AutoRemoveSeasons');
