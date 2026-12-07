@@ -229,6 +229,27 @@ changed like any other Jellyfin task.
 
 ## Install
 
+### Installing From Repository (Recommended)
+
+1. Go to the `Admin Dashboard`.
+2. In the left navigation menu, click on `Plugins`.
+3. In the top menu, click `Repositories`.
+4. Click the `+` icon to add a new repository.
+5. `Repository Name` can be anything.
+6. `URL` must be
+   `https://raw.githubusercontent.com/JasonXiao127/jellyfin-watchlist/main/manifest.json`.
+7. If done correctly you should see a new repository on the page.
+8. In the top menu, navigate to `Catalog`.
+9. Under the `General` section, click on `Watchlist`.
+10. Click `Install`.
+11. Restart Jellyfin.
+12. On the left navigation menu, click on `Plugins`.
+13. If successful, you will see `Watchlist` with status as `Active`.
+
+### Installing manually
+
+Use this for a local build or a release zip:
+
 1. Build the plugin or download a release.
 2. Stop Jellyfin.
 3. Create a folder named `Watchlist` inside Jellyfin's plugin directory
