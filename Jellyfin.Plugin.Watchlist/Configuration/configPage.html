@@ -450,7 +450,9 @@
                         dirty = false;
                         finishSubmit();
                         announce('Settings saved.');
-                        Dashboard.processPluginConfigurationUpdateResult(result);
+                        try {
+                            Dashboard.processPluginConfigurationUpdateResult(result);
+                        } catch (e) { /* settings already saved; announcement above stands */ }
                     }).catch(function (err) {
                         if (err && err.watchlistHandled) {
                             return;
@@ -493,6 +495,9 @@
                 setFormEnabled(false);
 
                 page.addEventListener('pageshow', function () {
+                    if (submitting) {
+                        return;
+                    }
                     if (dirty && loadedSnapshot) {
                         announce('Your unsaved changes were kept instead of being overwritten by a reload.');
                         return;

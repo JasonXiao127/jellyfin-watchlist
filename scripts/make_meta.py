@@ -26,6 +26,10 @@ def main() -> None:
     if not assemblies:
         assemblies = sorted(path.name for path in artifact_dir.glob("*.dll"))
 
+    missing = [name for name in assemblies if not (artifact_dir / name).is_file()]
+    if missing:
+        sys.exit(f"build.yaml artifacts not found in {artifact_dir}: {', '.join(missing)}")
+
     meta = {
         "guid": data.get("guid", ""),
         "name": data.get("name", ""),

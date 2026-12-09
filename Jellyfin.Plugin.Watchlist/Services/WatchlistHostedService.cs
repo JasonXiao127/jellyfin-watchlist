@@ -464,6 +464,13 @@ public sealed class WatchlistHostedService : IHostedService, IDisposable
                             if (item.Kind == WatchlistWorkKind.LibraryChanged)
                             {
                                 hasLibraryScan = true;
+
+                                // Producer coalescing ends at detection, not
+                                // after processing: clearing here means a
+                                // failure below cannot wedge the flag for the
+                                // rest of the process. New changes meanwhile
+                                // enqueue a fresh item; the pump coalesces.
+                                Interlocked.Exchange(ref _libraryChangePending, 0);
                             }
                             else
                             {
@@ -517,9 +524,6 @@ public sealed class WatchlistHostedService : IHostedService, IDisposable
 
                     if (hasLibraryScan)
                     {
-                        // Producer coalescing ends here; the scheduled pump
-                        // scan covers every change up to its quiet period.
-                        Interlocked.Exchange(ref _libraryChangePending, 0);
                         ScheduleLibraryScan();
                     }
                 }
@@ -597,10 +601,14 @@ public sealed class WatchlistHostedService : IHostedService, IDisposable
                 try
                 {
                     await WaitForLibraryScanAsync(LibraryChangedDelay, cancellationToken).ConfigureAwait(false);
-                    Volatile.Write(ref _lastLibraryScanTicks, DateTime.UtcNow.Ticks);
                     await _watchlistService
                         .ReconcileAsync(progress: null, cancellationToken: cancellationToken, forceReconcile: force)
                         .ConfigureAwait(false);
+
+                    // Stamp at completion: stamping at the start would let a
+                    // long scan satisfy the cooldown by ending and allow an
+                    // immediate back-to-back rescan.
+                    Volatile.Write(ref _lastLibraryScanTicks, DateTime.UtcNow.Ticks);
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {

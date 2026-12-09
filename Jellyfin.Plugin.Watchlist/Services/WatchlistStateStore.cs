@@ -645,9 +645,11 @@ public sealed class WatchlistStateStore
                 if (File.Exists(_filePath) && StateFileParses())
                 {
                     File.Copy(_filePath, _filePath + ".bak", overwrite: true);
+                    FsyncDirectory();
                 }
 
                 File.Move(tempPath, _filePath, overwrite: true);
+                FsyncDirectory();
                 return true;
             }
             catch (OperationCanceledException)
@@ -677,12 +679,30 @@ public sealed class WatchlistStateStore
         return false;
     }
 
+    private void FsyncDirectory()
+    {
+        // Best-effort: power loss can otherwise roll back the rename (or the
+        // .bak copy) despite the file fsync. Directory handles are not
+        // supported everywhere, so failures are debug-logged only.
+        try
+        {
+            using var stream = new FileStream(_directory, FileMode.Open, FileAccess.Read);
+            stream.Flush(flushToDisk: true);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Watchlist: could not fsync state directory {Path}.", _directory);
+        }
+    }
+
     private bool StateFileParses()
     {
         try
         {
             var json = File.ReadAllText(_filePath);
-            return JsonSerializer.Deserialize<WatchlistState>(json, JsonOptions) is not null;
+            var state = JsonSerializer.Deserialize<WatchlistState>(json, JsonOptions);
+            return state is not null
+                && (state.SchemaVersion == CurrentSchemaVersion || state.SchemaVersion == MinimumSupportedSchemaVersion);
         }
         catch (Exception)
         {
@@ -812,6 +832,14 @@ public sealed class WatchlistStateStore
                 _logger.LogWarning("Watchlist: recovered state from backup at {Path}.", backupPath);
                 return state;
             }
+        }
+        catch (Exception ex) when (ex is IOException and not FileNotFoundException and not DirectoryNotFoundException or UnauthorizedAccessException)
+        {
+            // Transient read failure: propagate so the caller retries the
+            // load later instead of locking in empty state for the process.
+            // A merely absent backup (FileNotFound) falls through to null.
+            _logger.LogDebug(ex, "Watchlist: backup state at {Path} could not be read yet; will retry.", backupPath);
+            throw;
         }
         catch (Exception ex)
         {
