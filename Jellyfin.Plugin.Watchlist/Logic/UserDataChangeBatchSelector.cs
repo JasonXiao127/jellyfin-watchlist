@@ -6,7 +6,10 @@ namespace Jellyfin.Plugin.Watchlist.Logic;
 /// <summary>
 /// Selects the user data changes a batch must keep so no favorite/play/rating
 /// transition is lost. For each item this preserves the first and last rating
-/// event plus the latest non-rating event, in arrival order.
+/// event plus the latest non-rating event, in arrival order. The latest
+/// non-rating <em>unplay</em> event is preserved as well: an unplay followed
+/// by a replay inside one batch must still re-arm the movie baseline before
+/// the replay is evaluated, or the replay would never remove the movie.
 /// </summary>
 public static class UserDataChangeBatchSelector
 {
@@ -46,6 +49,10 @@ public static class UserDataChangeBatchSelector
             else
             {
                 state.LatestOtherIndex = index;
+                if (!change.Played)
+                {
+                    state.LatestUnplayIndex = index;
+                }
             }
         }
 
@@ -71,6 +78,11 @@ public static class UserDataChangeBatchSelector
                 indices.Add(other);
             }
 
+            if (state.LatestUnplayIndex is { } unplay)
+            {
+                indices.Add(unplay);
+            }
+
             foreach (var index in indices)
             {
                 var change = changes[index];
@@ -91,5 +103,7 @@ public static class UserDataChangeBatchSelector
         public int? LastRatingIndex { get; set; }
 
         public int? LatestOtherIndex { get; set; }
+
+        public int? LatestUnplayIndex { get; set; }
     }
 }

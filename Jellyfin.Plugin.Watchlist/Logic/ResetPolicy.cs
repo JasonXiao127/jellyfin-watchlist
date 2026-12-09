@@ -16,8 +16,7 @@ public static class ResetPolicy
         bool hasTombstone,
         bool rewatchEnabled,
         bool autoRemoveEnabled,
-        bool isExempt,
-        bool dryRunPendingOnly = false)
+        bool isExempt)
     {
         if (!hasTombstone || !rewatchEnabled || !autoRemoveEnabled || isExempt)
         {
@@ -40,7 +39,7 @@ public static class ResetPolicy
     {
         ArgumentNullException.ThrowIfNull(fullyWatched);
 
-        if (!hasTombstone || !rewatchEnabled || !autoRemoveEnabled || isExempt)
+        if (!hasTombstone || !rewatchEnabled || !autoRemoveEnabled || isExempt || fullyWatched.IsUnknown)
         {
             return false;
         }

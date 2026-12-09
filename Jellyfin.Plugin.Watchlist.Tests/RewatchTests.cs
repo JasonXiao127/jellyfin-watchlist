@@ -140,6 +140,56 @@ public sealed class RewatchTests : IDisposable
     }
 
     [Fact]
+    public void ShouldRemoveSeason_NullObservation_DoesNotRemove()
+    {
+        var current = new CompletionResult(true, 2, 1, "FP");
+
+        Assert.False(RemovalPolicy.ShouldRemoveSeason(null, current));
+    }
+
+    [Fact]
+    public void UnknownCompletion_NeverRemovesOrReplaces()
+    {
+        var unknownComplete = new CompletionResult(true, 2, 1, "FP", IsUnknown: true);
+        var unknownSeason = CompletionResult.Unknown(1);
+
+        Assert.False(RemovalPolicy.ShouldRemoveSeason(new SeasonObservation(false, 2, 1, "A"), unknownComplete));
+        Assert.False(RemovalPolicy.ShouldReplaceSeasonObservation(new SeasonObservation(false, 2, 1, "A"), unknownComplete));
+        Assert.False(RemovalPolicy.ShouldReplaceSeasonObservation(new SeasonObservation(true, 2, 1, "A"), unknownSeason));
+        Assert.False(RemovalPolicy.ShouldRemoveSeries(new SeriesObservation(false, 2, 1, "A"), unknownComplete));
+        Assert.False(RemovalPolicy.ShouldReplaceSeriesObservation(new SeriesObservation(false, 2, 1, "A"), unknownComplete));
+        Assert.False(ResetPolicy.ShouldResetCompletion(unknownComplete, true, true, true, false));
+    }
+
+    [Fact]
+    public void ShouldReplaceSeasonObservation_Matrix()
+    {
+        var incomplete = new CompletionResult(false, 2, 1, "A");
+        var completeSame = new CompletionResult(true, 2, 1, "A");
+        var completeReplaced = new CompletionResult(true, 2, 1, "B");
+        var completeFewer = new CompletionResult(true, 1, 1, "A");
+        var incompleteMore = new CompletionResult(false, 3, 1, "B");
+
+        // First sighting always baselines.
+        Assert.True(RemovalPolicy.ShouldReplaceSeasonObservation(null, incomplete));
+
+        // An incomplete baseline always refreshes (shrinking cannot remove).
+        Assert.True(RemovalPolicy.ShouldReplaceSeasonObservation(new SeasonObservation(false, 2, 1, "A"), incomplete));
+        Assert.True(RemovalPolicy.ShouldReplaceSeasonObservation(new SeasonObservation(false, 2, 1, "A"), completeFewer));
+
+        // A complete baseline never shrinks to fewer episodes.
+        Assert.False(RemovalPolicy.ShouldReplaceSeasonObservation(new SeasonObservation(true, 2, 1, "A"), completeFewer));
+
+        // Complete -> complete always refreshes (same or replaced content).
+        Assert.True(RemovalPolicy.ShouldReplaceSeasonObservation(new SeasonObservation(true, 2, 1, "A"), completeSame));
+        Assert.True(RemovalPolicy.ShouldReplaceSeasonObservation(new SeasonObservation(true, 2, 1, "A"), completeReplaced));
+
+        // Complete -> incomplete only re-baselines on new content.
+        Assert.False(RemovalPolicy.ShouldReplaceSeasonObservation(new SeasonObservation(true, 2, 1, "A"), incomplete));
+        Assert.True(RemovalPolicy.ShouldReplaceSeasonObservation(new SeasonObservation(true, 2, 1, "A"), incompleteMore));
+    }
+
+    [Fact]
     public void ResetPolicy_Movie_RequiresPlayedAndTombstone()
     {
         Assert.True(ResetPolicy.ShouldResetMovie(true, true, true, true, false));
@@ -160,6 +210,8 @@ public sealed class RewatchTests : IDisposable
         Assert.False(ResetPolicy.ShouldResetCompletion(incomplete, true, true, true, false));
         Assert.False(ResetPolicy.ShouldResetCompletion(complete, false, true, true, false));
         Assert.False(ResetPolicy.ShouldResetCompletion(complete, true, false, true, false));
+        Assert.False(ResetPolicy.ShouldResetCompletion(complete, true, true, false, false));
+        Assert.False(ResetPolicy.ShouldResetCompletion(complete, true, true, true, true));
     }
 
     [Fact]

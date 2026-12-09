@@ -54,7 +54,7 @@ public static class RemovalPolicy
     {
         ArgumentNullException.ThrowIfNull(current);
 
-        if (!current.IsComplete || observed is null)
+        if (current.IsUnknown || !current.IsComplete || observed is null)
         {
             return false;
         }
@@ -114,7 +114,7 @@ public static class RemovalPolicy
     {
         ArgumentNullException.ThrowIfNull(current);
 
-        if (!current.IsComplete || observed is null)
+        if (current.IsUnknown || !current.IsComplete || observed is null)
         {
             return false;
         }
@@ -152,6 +152,12 @@ public static class RemovalPolicy
     public static bool ShouldReplaceSeasonObservation(SeasonObservation? observed, CompletionResult current)
     {
         ArgumentNullException.ThrowIfNull(current);
+
+        // A failed evaluation (unknown) must never replace a real baseline.
+        if (current.IsUnknown)
+        {
+            return false;
+        }
 
         if (observed is null)
         {
@@ -196,6 +202,12 @@ public static class RemovalPolicy
     public static bool ShouldReplaceSeriesObservation(SeriesObservation? observed, CompletionResult current)
     {
         ArgumentNullException.ThrowIfNull(current);
+
+        // A failed evaluation (unknown) must never replace a real baseline.
+        if (current.IsUnknown)
+        {
+            return false;
+        }
 
         if (observed is null)
         {

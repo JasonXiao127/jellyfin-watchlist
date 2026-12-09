@@ -29,6 +29,12 @@ public sealed class ExemptTagMatcherTests
     }
 
     [Fact]
+    public void WhitespacePaddedTag_IsExempt()
+    {
+        Assert.True(ExemptTagMatcher.Matches(["  keep-favorite  "], "keep-favorite"));
+    }
+
+    [Fact]
     public void NullTags_AreNotExempt()
     {
         Assert.False(ExemptTagMatcher.Matches(null, "keep-favorite"));

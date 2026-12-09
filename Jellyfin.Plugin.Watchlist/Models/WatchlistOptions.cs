@@ -43,8 +43,10 @@ public sealed record WatchlistOptions(
         if (!Enum.TryParse<CompletionMode>(config.CompletionMode, ignoreCase: true, out var parsed)
             || !Enum.IsDefined(typeof(CompletionMode), parsed))
         {
+            // Strip CR/LF so a hand-edited value cannot forge extra log lines.
+            var shown = (config.CompletionMode ?? string.Empty).Replace("\r", " ").Replace("\n", " ");
             onWarning?.Invoke(
-                $"Watchlist: invalid completion mode '{config.CompletionMode}'; using {CompletionMode.EndedAndFullyWatched}.");
+                $"Watchlist: invalid completion mode '{shown}'; using {CompletionMode.EndedAndFullyWatched}.");
         }
         else
         {
