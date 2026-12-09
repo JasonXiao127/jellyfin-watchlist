@@ -16,16 +16,19 @@
                         from Favorites when the user completes it. There is no separate list or
                         custom page: the native Favorites page is the watchlist.
                     </p>
-                    <div style="padding:1em;margin:1em 0;border-radius:6px;background:rgba(255,193,7,0.12);">
+                    <style>
+                        .watchlist-callout { padding:1em; margin:1em 0; border-radius:6px; background:rgba(255,193,7,0.12); border:1px solid rgba(255,193,7,0.35); }
+                    </style>
+                    <div class="watchlist-callout">
                         <strong>How to use (works on web, mobile, and TV):</strong>
                         <ol style="margin:0.5em 0 0;padding-left:1.5em;">
-                            <li>Star a movie, series, or season with the &#9733; favorite button.</li>
+                            <li>Star a movie, series, or season with the <span aria-hidden="true">&#9733;</span> favorite button.</li>
                             <li>Find it later on the Favorites page.</li>
                             <li>Watch it normally. The plugin removes it from Favorites when complete.</li>
                             <li>Star a finished item again to rewatch: if it is still fully watched, its played state is cleared. Re-adding an airing item just resumes tracking.</li>
                         </ol>
                     </div>
-                    <div style="padding:1em;margin:1em 0 1.5em;border-radius:6px;background:rgba(255,193,7,0.12);">
+                    <div class="watchlist-callout" style="margin-bottom:1.5em;">
                         <strong>Favorites are shared with normal Jellyfin use.</strong>
                         A favorite that was already complete when it was starred is kept, and
                         re-starring a completed item keeps it again unless the plugin removed it
@@ -35,6 +38,7 @@
                 </div>
 
                 <form id="WatchlistConfigForm">
+                    <div id="WatchlistConfigStatus" role="status" aria-live="polite" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;"></div>
                     <div class="selectContainer">
                         <label class="selectLabel" for="CompletionMode">When should a series be removed?</label>
                         <select is="emby-select" id="CompletionMode" class="emby-select-withcolor emby-select">
@@ -144,7 +148,7 @@
 
                     <div class="inputContainer">
                         <label class="inputLabel inputLabelUnfocused" for="ExemptTag">Exempt tag</label>
-                        <input id="ExemptTag" type="text" is="emby-input" />
+                        <input id="ExemptTag" type="text" is="emby-input" maxlength="128" />
                         <div class="fieldDescription">
                             Movies, series, and seasons with this tag are never auto-removed. Leave empty
                             to disable the exempt tag. Default: <code>keep-favorite</code>.
@@ -161,7 +165,7 @@
                             missed events and metadata changes, such as a series becoming Ended
                             after it was watched. Turning this off also disables the Watchlist
                             cleanup task below, including manual runs. You can run a scan on
-                            demand from Dashboard &rarr; Scheduled Tasks &rarr; Watchlist cleanup
+                            demand from Dashboard <span aria-hidden="true">&rarr;</span> Scheduled Tasks <span aria-hidden="true">&rarr;</span> Watchlist cleanup
                             while it is on.
                         </div>
                     </div>
@@ -178,8 +182,11 @@
                     </div>
 
                     <div>
-                        <button is="emby-button" type="submit" class="raised button-submit block emby-button">
+                        <button is="emby-button" type="submit" id="WatchlistSaveButton" class="raised button-submit block emby-button" disabled>
                             <span>Save</span>
+                        </button>
+                        <button is="emby-button" type="button" id="WatchlistResetButton" class="raised emby-button" disabled>
+                            <span>Reset to saved settings</span>
                         </button>
                     </div>
                 </form>
@@ -191,76 +198,306 @@
                 var pluginId = '8b2cb734-efac-4399-8a1e-fe20e368a24a';
                 var page = document.querySelector('#WatchlistConfigPage');
                 var form = document.querySelector('#WatchlistConfigForm');
+                if (!page || !form) {
+                    return;
+                }
+
                 var completionModes = ['EndedAndFullyWatched', 'CaughtUp', 'LatestSeasonWatched'];
 
+                // Single field-descriptor table driving load, save, snapshot
+                // comparison, and reset. `def` mirrors PluginConfiguration.cs
+                // defaults for configs that predate a field.
+                var boolFields = [
+                    { id: 'AutoRemoveMovies', def: true },
+                    { id: 'AutoRemoveSeries', def: true },
+                    { id: 'AutoRemoveSeasons', def: true },
+                    { id: 'WaitForAiring', def: true },
+                    { id: 'EnableRewatch', def: true },
+                    { id: 'ExcludeSpecials', def: true },
+                    { id: 'TreatUnknownSeriesStatusAsEnded', def: false },
+                    { id: 'EnableReconciliation', def: true },
+                    { id: 'DryRun', def: false }
+                ];
+
+                var loadedSnapshot = null;
+                var loadedRawMode = null;
+                var dirty = false;
+                var submitting = false;
+                var loadToken = 0;
+
+                function byId(id) {
+                    return document.getElementById(id);
+                }
+
+                function showLoading() {
+                    try { Dashboard.showLoadingMsg(); } catch (e) { /* host global absent */ }
+                }
+
+                function hideLoading() {
+                    try { Dashboard.hideLoadingMsg(); } catch (e) { /* host global absent */ }
+                }
+
+                function announce(message) {
+                    var status = byId('WatchlistConfigStatus');
+                    if (status) {
+                        status.textContent = message;
+                    }
+                }
+
+                function alertUser(message) {
+                    announce(message);
+                    try {
+                        if (window.Dashboard && Dashboard.alert) {
+                            Dashboard.alert(message);
+                            return;
+                        }
+                    } catch (e) { /* fall through */ }
+                    window.alert(message);
+                }
+
+                function setFormEnabled(enabled) {
+                    var controls = form.querySelectorAll('input, select, button');
+                    for (var i = 0; i < controls.length; i++) {
+                        controls[i].disabled = !enabled;
+                    }
+                }
+
+                function toBool(value, def) {
+                    if (typeof value === 'boolean') {
+                        return value;
+                    }
+                    if (value === 'true') {
+                        return true;
+                    }
+                    if (value === 'false') {
+                        return false;
+                    }
+                    return def;
+                }
+
+                // Case-insensitive like the backend Enum.TryParse; returns
+                // null for values the backend would also reject.
                 function normalizeCompletionMode(value) {
-                    return completionModes.indexOf(value) === -1
-                        ? 'EndedAndFullyWatched'
-                        : value;
+                    if (typeof value !== 'string') {
+                        return null;
+                    }
+                    var wanted = value.toLowerCase();
+                    for (var i = 0; i < completionModes.length; i++) {
+                        if (completionModes[i].toLowerCase() === wanted) {
+                            return completionModes[i];
+                        }
+                    }
+                    return null;
                 }
 
-                function getValue(id) {
-                    return document.querySelector('#' + id).value;
+                function knownFromConfig(config) {
+                    var known = {};
+                    var canonical = normalizeCompletionMode(config.CompletionMode);
+                    known.CompletionMode = canonical === null
+                        ? (config.CompletionMode ? '' : 'EndedAndFullyWatched')
+                        : canonical;
+                    for (var i = 0; i < boolFields.length; i++) {
+                        known[boolFields[i].id] = toBool(config[boolFields[i].id], boolFields[i].def);
+                    }
+                    known.ExemptTag = config.ExemptTag == null ? 'keep-favorite' : String(config.ExemptTag).trim();
+                    return known;
                 }
 
-                function getChecked(id) {
-                    return document.querySelector('#' + id).checked;
+                function applyKnown(known) {
+                    var modeSelect = byId('CompletionMode');
+                    if (modeSelect) {
+                        if (completionModes.indexOf(known.CompletionMode) === -1) {
+                            var existing = modeSelect.querySelector('option[value=""]');
+                            if (!existing) {
+                                existing = document.createElement('option');
+                                existing.value = '';
+                                existing.disabled = true;
+                                modeSelect.appendChild(existing);
+                            }
+                            existing.textContent = 'Unknown saved value: ' + (loadedRawMode || '(empty)');
+                        }
+                        modeSelect.value = known.CompletionMode;
+                    }
+                    for (var i = 0; i < boolFields.length; i++) {
+                        var el = byId(boolFields[i].id);
+                        if (el) {
+                            el.checked = known[boolFields[i].id];
+                        }
+                    }
+                    var tag = byId('ExemptTag');
+                    if (tag) {
+                        tag.value = known.ExemptTag;
+                    }
                 }
 
-                page.addEventListener('pageshow', function () {
-                    Dashboard.showLoadingMsg();
+                function knownFromForm() {
+                    var known = {};
+                    var modeSelect = byId('CompletionMode');
+                    known.CompletionMode = modeSelect ? modeSelect.value : '';
+                    for (var i = 0; i < boolFields.length; i++) {
+                        var el = byId(boolFields[i].id);
+                        known[boolFields[i].id] = el ? el.checked : boolFields[i].def;
+                    }
+                    var tag = byId('ExemptTag');
+                    known.ExemptTag = tag ? tag.value.trim() : '';
+                    return known;
+                }
+
+                function sameKnown(a, b) {
+                    return JSON.stringify(a) === JSON.stringify(b);
+                }
+
+                function wireDescriptions() {
+                    var ids = ['CompletionMode', 'ExemptTag'];
+                    for (var i = 0; i < boolFields.length; i++) {
+                        ids.push(boolFields[i].id);
+                    }
+                    ids.forEach(function (id) {
+                        var el = byId(id);
+                        if (!el) {
+                            return;
+                        }
+                        var container = el.closest
+                            ? el.closest('.selectContainer, .checkboxContainer, .inputContainer')
+                            : null;
+                        var scope = container || el.parentElement;
+                        var desc = scope && scope.querySelector('.fieldDescription');
+                        if (desc) {
+                            if (!desc.id) {
+                                desc.id = id + '-description';
+                            }
+                            el.setAttribute('aria-describedby', desc.id);
+                        }
+                    });
+                }
+
+                function loadConfig() {
+                    var token = ++loadToken;
+                    showLoading();
                     ApiClient.getPluginConfiguration(pluginId).then(function (config) {
-                        document.querySelector('#CompletionMode').value =
-                            normalizeCompletionMode(config.CompletionMode);
-                        document.querySelector('#AutoRemoveMovies').checked =
-                            config.AutoRemoveMovies !== false;
-                        document.querySelector('#AutoRemoveSeries').checked =
-                            config.AutoRemoveSeries !== false;
-                        document.querySelector('#AutoRemoveSeasons').checked =
-                            config.AutoRemoveSeasons !== false;
-                        document.querySelector('#WaitForAiring').checked =
-                            config.WaitForAiring !== false;
-                        document.querySelector('#EnableRewatch').checked =
-                            config.EnableRewatch !== false;
-                        document.querySelector('#ExcludeSpecials').checked =
-                            config.ExcludeSpecials !== false;
-                        document.querySelector('#TreatUnknownSeriesStatusAsEnded').checked =
-                            config.TreatUnknownSeriesStatusAsEnded === true;
-                        document.querySelector('#ExemptTag').value =
-                            config.ExemptTag == null ? 'keep-favorite' : config.ExemptTag;
-                        document.querySelector('#EnableReconciliation').checked =
-                            config.EnableReconciliation !== false;
-                        document.querySelector('#DryRun').checked =
-                            config.DryRun === true;
-                        Dashboard.hideLoadingMsg();
+                        if (token !== loadToken) {
+                            return; // stale load: a newer one superseded this
+                        }
+                        loadedRawMode = config.CompletionMode;
+                        loadedSnapshot = knownFromConfig(config);
+                        applyKnown(loadedSnapshot);
+                        dirty = false;
+                        setFormEnabled(true);
+                        hideLoading();
+                        announce('Settings loaded.');
+                        if (normalizeCompletionMode(config.CompletionMode) === null && config.CompletionMode) {
+                            alertUser('The saved completion mode "' + String(config.CompletionMode) + '" is not recognized. Choose a mode before saving; saving with the unknown value shown is blocked.');
+                        }
                     }).catch(function () {
-                        Dashboard.hideLoadingMsg();
+                        if (token !== loadToken) {
+                            return;
+                        }
+                        hideLoading();
+                        // Stay disabled: the markup defaults are NOT the saved
+                        // settings, and an enabled Save here would overwrite
+                        // the real configuration with them.
+                        alertUser('Failed to load Watchlist settings. Your saved settings were not changed. Reopen this page to retry.');
+                    });
+                }
+
+                function finishSubmit() {
+                    submitting = false;
+                    hideLoading();
+                    setFormEnabled(true);
+                }
+
+                form.addEventListener('submit', function (e) {
+                    e.preventDefault();
+                    if (submitting || !loadedSnapshot) {
+                        return;
+                    }
+
+                    var formKnown = knownFromForm();
+                    if (completionModes.indexOf(formKnown.CompletionMode) === -1) {
+                        alertUser('Choose a valid completion mode before saving.');
+                        return;
+                    }
+
+                    submitting = true;
+                    setFormEnabled(false);
+                    showLoading();
+
+                    ApiClient.getPluginConfiguration(pluginId).then(function (config) {
+                        var freshKnown = knownFromConfig(config);
+                        if (!sameKnown(freshKnown, loadedSnapshot)) {
+                            // Another tab/admin saved in the meantime. Abort
+                            // instead of silently reverting their changes to
+                            // known fields, and show the latest values.
+                            loadedRawMode = config.CompletionMode;
+                            loadedSnapshot = freshKnown;
+                            applyKnown(freshKnown);
+                            dirty = false;
+                            finishSubmit();
+                            alertUser('Settings were changed elsewhere since this page loaded. Your save was cancelled and the latest settings are shown. Review and save again if needed.');
+                            var err = new Error('diverged');
+                            err.watchlistHandled = true;
+                            throw err;
+                        }
+
+                        config.CompletionMode = formKnown.CompletionMode;
+                        for (var i = 0; i < boolFields.length; i++) {
+                            config[boolFields[i].id] = formKnown[boolFields[i].id];
+                        }
+                        config.ExemptTag = formKnown.ExemptTag;
+                        return ApiClient.updatePluginConfiguration(pluginId, config);
+                    }).then(function (result) {
+                        loadedSnapshot = knownFromForm();
+                        dirty = false;
+                        finishSubmit();
+                        announce('Settings saved.');
+                        Dashboard.processPluginConfigurationUpdateResult(result);
+                    }).catch(function (err) {
+                        if (err && err.watchlistHandled) {
+                            return;
+                        }
+                        finishSubmit();
+                        // Keep the user's edits in the form; say plainly that
+                        // nothing was saved so success is never ambiguous.
+                        alertUser('Failed to save Watchlist settings. Nothing was saved; your edits are still in the form. Check your connection and try again.');
                     });
                 });
 
-                form.addEventListener('submit', function (e) {
-                    Dashboard.showLoadingMsg();
-                    ApiClient.getPluginConfiguration(pluginId).then(function (config) {
-                        config.CompletionMode = normalizeCompletionMode(getValue('CompletionMode'));
-                        config.AutoRemoveMovies = getChecked('AutoRemoveMovies');
-                        config.AutoRemoveSeries = getChecked('AutoRemoveSeries');
-                        config.AutoRemoveSeasons = getChecked('AutoRemoveSeasons');
-                        config.WaitForAiring = getChecked('WaitForAiring');
-                        config.EnableRewatch = getChecked('EnableRewatch');
-                        config.ExcludeSpecials = getChecked('ExcludeSpecials');
-                        config.TreatUnknownSeriesStatusAsEnded = getChecked('TreatUnknownSeriesStatusAsEnded');
-                        config.ExemptTag = getValue('ExemptTag').trim();
-                        config.EnableReconciliation = getChecked('EnableReconciliation');
-                        config.DryRun = getChecked('DryRun');
+                form.addEventListener('input', function () {
+                    dirty = true;
+                });
+                form.addEventListener('change', function () {
+                    dirty = true;
+                });
 
-                        return ApiClient.updatePluginConfiguration(pluginId, config);
-                    }).then(function (result) {
-                        Dashboard.processPluginConfigurationUpdateResult(result);
-                    }).catch(function () {
-                        Dashboard.hideLoadingMsg();
+                var resetButton = byId('WatchlistResetButton');
+                if (resetButton) {
+                    resetButton.addEventListener('click', function () {
+                        if (!loadedSnapshot) {
+                            return;
+                        }
+                        applyKnown(loadedSnapshot);
+                        dirty = false;
+                        announce('Reverted to the saved settings.');
                     });
-                    e.preventDefault();
-                    return false;
+                }
+
+                wireDescriptions();
+
+                if (!window.Dashboard || !window.ApiClient) {
+                    announce('Jellyfin dashboard API unavailable; Watchlist settings cannot be loaded.');
+                    return;
+                }
+
+                // Not editable until the saved configuration actually
+                // arrives; markup defaults must never look like real config.
+                setFormEnabled(false);
+
+                page.addEventListener('pageshow', function () {
+                    if (dirty && loadedSnapshot) {
+                        announce('Your unsaved changes were kept instead of being overwritten by a reload.');
+                        return;
+                    }
+                    loadConfig();
                 });
             })();
         </script>
