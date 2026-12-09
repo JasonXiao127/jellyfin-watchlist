@@ -98,6 +98,53 @@ public sealed class WatchlistWorkQueueTests
         Assert.Contains("Startup", error.Message);
     }
 
+    [Fact]
+    public void ParallelWriters_AcceptedPlusDroppedEqualsAttempts()
+    {
+        var logger = new CapturingLogger<WatchlistWorkQueue>();
+        var queue = new WatchlistWorkQueue(logger, capacity: 100);
+        var attempts = 0;
+        var accepted = 0;
+
+        Parallel.For(0, 8, _ =>
+        {
+            for (var i = 0; i < 250; i++)
+            {
+                Interlocked.Increment(ref attempts);
+                if (queue.TryEnqueue(Event(Guid.NewGuid(), Guid.NewGuid(), $"event {i}")))
+                {
+                    Interlocked.Increment(ref accepted);
+                }
+            }
+        });
+
+        var drained = 0;
+        while (queue.Reader.TryRead(out _))
+        {
+            drained++;
+        }
+
+        Assert.Equal(2000, attempts);
+        Assert.Equal(accepted, drained);
+        Assert.Equal(2000, accepted + queue.DroppedCount);
+    }
+
+    [Fact]
+    public void Complete_ThenEnqueueReturnsFalseWithoutCountingDrop()
+    {
+        var logger = new CapturingLogger<WatchlistWorkQueue>();
+        var queue = new WatchlistWorkQueue(logger, capacity: 10);
+
+        Assert.True(queue.TryEnqueue(Event(Guid.NewGuid(), Guid.NewGuid(), "queued")));
+        queue.Complete();
+
+        Assert.False(queue.TryEnqueue(Event(Guid.NewGuid(), Guid.NewGuid(), "late")));
+        Assert.Equal(0, queue.DroppedCount);
+        Assert.True(queue.Reader.TryRead(out var item));
+        Assert.Equal("queued", item.Description);
+        Assert.False(queue.Reader.TryRead(out _));
+    }
+
     private static WatchlistWorkItem Event(Guid userId, Guid itemId, string description)
     {
         return new WatchlistWorkItem(

@@ -35,9 +35,12 @@ public sealed class WatchlistHostedService : IHostedService, IDisposable
     private bool _subscribedUserData;
     private bool _subscribedLibrary;
     private bool _disposed;
+    private volatile bool _stopping;
+    private int _libraryChangePending;
     private long _lastLibraryChangeTicks;
     private long _lastLibraryScanTicks;
     private bool _libraryScanRequested;
+    private bool _forceReconcileRequested;
     private bool _scanPumpActive;
     private Task? _scanPumpTask;
 
@@ -64,6 +67,18 @@ public sealed class WatchlistHostedService : IHostedService, IDisposable
     /// <inheritdoc />
     public Task StartAsync(CancellationToken cancellationToken)
     {
+        if (_disposed)
+        {
+            throw new ObjectDisposedException(nameof(WatchlistHostedService));
+        }
+
+        if (_worker is not null)
+        {
+            // Already started: never double-subscribe event handlers.
+            return Task.CompletedTask;
+        }
+
+        _stopping = false;
         _worker = Task.Run(() => ProcessAsync(_cancellationTokenSource.Token), cancellationToken);
 
         // Queue the startup scan before subscribing so events that arrive
@@ -90,6 +105,10 @@ public sealed class WatchlistHostedService : IHostedService, IDisposable
     /// <inheritdoc />
     public async Task StopAsync(CancellationToken cancellationToken)
     {
+        // Block respawns, delayed scans, and config resubscription from here
+        // on, including while the drain below is still running.
+        _stopping = true;
+
         if (_subscribedUserData)
         {
             _userDataManager.UserDataSaved -= OnUserDataSaved;
@@ -104,15 +123,7 @@ public sealed class WatchlistHostedService : IHostedService, IDisposable
             _subscribedLibrary = false;
         }
 
-        if (_subscribedPlugin is not null)
-        {
-            _subscribedPlugin.ConfigurationChanged -= OnConfigurationChanged;
-            _subscribedPlugin = null;
-        }
-        else if (Plugin.Instance is { } current)
-        {
-            current.ConfigurationChanged -= OnConfigurationChanged;
-        }
+        UnsubscribeFromConfig();
 
         // Drain queued work before cancelling so tracked completions are not
         // lost when reconciliation is disabled. Fall back to cancellation if
@@ -147,21 +158,29 @@ public sealed class WatchlistHostedService : IHostedService, IDisposable
         }
 
         // A library scan may still be waiting out its quiet period. Give it a
-        // chance to finish so a pending baseline refresh is not lost.
-        Task? scanPump;
-        lock (_scanSync)
+        // chance to finish so a pending baseline refresh is not lost. Loop
+        // until no pump remains: a pump that respawns itself must not be
+        // able to outlive StopAsync by swapping _scanPumpTask mid-await.
+        while (true)
         {
-            scanPump = _scanPumpTask;
-        }
+            Task? scanPump;
+            lock (_scanSync)
+            {
+                scanPump = _scanPumpTask;
+            }
 
-        if (scanPump is not null)
-        {
+            if (scanPump is null)
+            {
+                break;
+            }
+
             try
             {
                 await scanPump.WaitAsync(TimeSpan.FromSeconds(15), cancellationToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
+                break;
             }
             catch (TimeoutException)
             {
@@ -178,6 +197,8 @@ public sealed class WatchlistHostedService : IHostedService, IDisposable
                 {
                     _logger.LogWarning("Watchlist: background library scan did not stop after cancellation.");
                 }
+
+                break;
             }
         }
     }
@@ -191,6 +212,7 @@ public sealed class WatchlistHostedService : IHostedService, IDisposable
         }
 
         _disposed = true;
+        _stopping = true;
 
         if (_subscribedUserData)
         {
@@ -206,15 +228,7 @@ public sealed class WatchlistHostedService : IHostedService, IDisposable
             _subscribedLibrary = false;
         }
 
-        if (_subscribedPlugin is not null)
-        {
-            _subscribedPlugin.ConfigurationChanged -= OnConfigurationChanged;
-            _subscribedPlugin = null;
-        }
-        else if (Plugin.Instance is { } plugin)
-        {
-            plugin.ConfigurationChanged -= OnConfigurationChanged;
-        }
+        UnsubscribeFromConfig();
 
         // Stop the worker even when the host disposes without stopping first.
         // There is nothing to await here; StopAsync still owns the drain.
@@ -227,7 +241,28 @@ public sealed class WatchlistHostedService : IHostedService, IDisposable
         {
         }
 
-        _cancellationTokenSource.Dispose();
+        // Deliberately do not dispose _cancellationTokenSource: the worker
+        // and scan pump may still hold its token, and disposing surfaces as
+        // ObjectDisposedException in their delay/read loops. Cancelling is
+        // enough; the source is reclaimed with the service.
+    }
+
+    private void UnsubscribeFromConfig()
+    {
+        // Lock-guarded to match TrySubscribeToConfig: without it the worker
+        // could re-attach the handler after StopAsync unsubscribed it.
+        lock (_configSync)
+        {
+            if (_subscribedPlugin is not null)
+            {
+                _subscribedPlugin.ConfigurationChanged -= OnConfigurationChanged;
+                _subscribedPlugin = null;
+            }
+            else if (Plugin.Instance is { } current)
+            {
+                current.ConfigurationChanged -= OnConfigurationChanged;
+            }
+        }
     }
 
     /// <summary>
@@ -239,6 +274,21 @@ public sealed class WatchlistHostedService : IHostedService, IDisposable
     {
         lock (_configSync)
         {
+            if (_stopping || _disposed)
+            {
+                return;
+            }
+
+            // Adopt a replacement plugin instance instead of staying
+            // subscribed to a dead one forever.
+            if (_subscribedPlugin is { } existing
+                && Plugin.Instance is { } current
+                && !ReferenceEquals(existing, current))
+            {
+                existing.ConfigurationChanged -= OnConfigurationChanged;
+                _subscribedPlugin = null;
+            }
+
             if (_subscribedPlugin is not null)
             {
                 return;
@@ -293,53 +343,16 @@ public sealed class WatchlistHostedService : IHostedService, IDisposable
             return;
         }
 
+        // Do not resolve FindSeriesId/FindSeasonId here: this handler runs
+        // synchronously on Jellyfin's publisher (often a request) thread.
+        // Empty ids are resolved lazily in the worker (SafeFindSeriesId /
+        // SafeFindSeasonId) when the event is processed.
         var seriesId = Guid.Empty;
         var seasonId = Guid.Empty;
         if (eventArgs.Item is Episode episode)
         {
             seriesId = episode.SeriesId;
-            if (seriesId == Guid.Empty)
-            {
-                try
-                {
-                    seriesId = episode.FindSeriesId();
-                }
-                catch (OperationCanceledException)
-                {
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogDebug(
-                        ex,
-                        "Watchlist: could not resolve the series of episode '{EpisodeName}' ({EpisodeId}).",
-                        episode.Name,
-                        episode.Id);
-                    seriesId = Guid.Empty;
-                }
-            }
-
             seasonId = episode.SeasonId;
-            if (seasonId == Guid.Empty)
-            {
-                try
-                {
-                    seasonId = episode.FindSeasonId();
-                }
-                catch (OperationCanceledException)
-                {
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogDebug(
-                        ex,
-                        "Watchlist: could not resolve the season of episode '{EpisodeName}' ({EpisodeId}).",
-                        episode.Name,
-                        episode.Id);
-                    seasonId = Guid.Empty;
-                }
-            }
         }
 
         var change = new UserDataChange(
@@ -360,11 +373,15 @@ public sealed class WatchlistHostedService : IHostedService, IDisposable
 
         if (!_queue.TryEnqueue(workItem))
         {
-            // The queue counts and logs drops; keep per-event detail at debug.
-            _logger.LogDebug(
-                "Watchlist: event for user {UserId} item {ItemId} was not queued.",
+            // The queue counts and logs drops. A dropped user event is
+            // normally rescued by the next scan, but reconciliation may be
+            // disabled by configuration: request a forced scan on the pump
+            // (which needs no queue slot) so the transition is not lost.
+            _logger.LogWarning(
+                "Watchlist: event for user {UserId} item {ItemId} was dropped because the queue is full; scheduling a forced reconciliation.",
                 eventArgs.UserId,
                 eventArgs.Item.Id);
+            ScheduleLibraryScan(force: true);
         }
     }
 
@@ -385,7 +402,21 @@ public sealed class WatchlistHostedService : IHostedService, IDisposable
         if (eventArgs.Item is Episode or Series or Season or Movie)
         {
             Volatile.Write(ref _lastLibraryChangeTicks, DateTime.UtcNow.Ticks);
-            _queue.TryEnqueue(WatchlistWorkItem.LibraryChanged(LibraryChangedDelay));
+
+            // Coalesce at the producer: a library scan changes thousands of
+            // items, and enqueueing one LibraryChanged per item would fill
+            // the bounded queue with noise and drop live user events. Only
+            // the false-to-true transition enqueues; the worker clears the
+            // flag when it schedules the scan pump.
+            if (Interlocked.Exchange(ref _libraryChangePending, 1) == 0
+                && !_queue.TryEnqueue(WatchlistWorkItem.LibraryChanged(LibraryChangedDelay)))
+            {
+                // Dropped because the queue is full: clear the flag so the
+                // next library change retries instead of staying coalesced
+                // forever, and trigger the pump directly (it needs no slot).
+                Interlocked.Exchange(ref _libraryChangePending, 0);
+                ScheduleLibraryScan();
+            }
         }
     }
 
@@ -407,7 +438,11 @@ public sealed class WatchlistHostedService : IHostedService, IDisposable
                     // happens inside the service through the single batched
                     // call.
                     var batch = new List<WatchlistWorkItem> { first };
-                    while (_queue.Reader.TryRead(out var extra))
+
+                    // Cap the drain: producers refill freed slots during it,
+                    // so an uncapped drain could grow well past capacity
+                    // under sustained load. The rest stays queued.
+                    while (batch.Count < 1000 && _queue.Reader.TryRead(out var extra))
                     {
                         batch.Add(extra);
                     }
@@ -464,13 +499,27 @@ public sealed class WatchlistHostedService : IHostedService, IDisposable
                     if (blockingDelay is not null)
                     {
                         await Task.Delay(blockingDelay.Value, cancellationToken).ConfigureAwait(false);
-                        await _watchlistService
-                            .ReconcileAsync(progress: null, cancellationToken: cancellationToken)
-                            .ConfigureAwait(false);
+
+                        // A startup/reinitialize scan that finishes its delay
+                        // during shutdown must not run a full scan on the way
+                        // out.
+                        if (_stopping)
+                        {
+                            _logger.LogDebug("Watchlist: skipping delayed scan because the service is stopping.");
+                        }
+                        else
+                        {
+                            await _watchlistService
+                                .ReconcileAsync(progress: null, cancellationToken: cancellationToken)
+                                .ConfigureAwait(false);
+                        }
                     }
 
                     if (hasLibraryScan)
                     {
+                        // Producer coalescing ends here; the scheduled pump
+                        // scan covers every change up to its quiet period.
+                        Interlocked.Exchange(ref _libraryChangePending, 0);
                         ScheduleLibraryScan();
                     }
                 }
@@ -496,11 +545,21 @@ public sealed class WatchlistHostedService : IHostedService, IDisposable
     /// it re-checks for new requests after every scan, so no request is lost
     /// and user-data events are never stuck behind a quiet-period wait.
     /// </summary>
-    private void ScheduleLibraryScan()
+    private void ScheduleLibraryScan(bool force = false)
     {
         lock (_scanSync)
         {
+            if (_stopping)
+            {
+                return;
+            }
+
             _libraryScanRequested = true;
+            if (force)
+            {
+                _forceReconcileRequested = true;
+            }
+
             if (_scanPumpActive)
             {
                 return;
@@ -517,6 +576,7 @@ public sealed class WatchlistHostedService : IHostedService, IDisposable
         {
             while (true)
             {
+                bool force;
                 lock (_scanSync)
                 {
                     if (!_libraryScanRequested)
@@ -525,6 +585,13 @@ public sealed class WatchlistHostedService : IHostedService, IDisposable
                     }
 
                     _libraryScanRequested = false;
+                    force = _forceReconcileRequested;
+                    _forceReconcileRequested = false;
+                }
+
+                if (_stopping)
+                {
+                    return;
                 }
 
                 try
@@ -532,7 +599,7 @@ public sealed class WatchlistHostedService : IHostedService, IDisposable
                     await WaitForLibraryScanAsync(LibraryChangedDelay, cancellationToken).ConfigureAwait(false);
                     Volatile.Write(ref _lastLibraryScanTicks, DateTime.UtcNow.Ticks);
                     await _watchlistService
-                        .ReconcileAsync(progress: null, cancellationToken: cancellationToken)
+                        .ReconcileAsync(progress: null, cancellationToken: cancellationToken, forceReconcile: force)
                         .ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -553,7 +620,7 @@ public sealed class WatchlistHostedService : IHostedService, IDisposable
             bool restart;
             lock (_scanSync)
             {
-                restart = _libraryScanRequested && !cancellationToken.IsCancellationRequested;
+                restart = _libraryScanRequested && !_stopping && !cancellationToken.IsCancellationRequested;
                 if (!restart)
                 {
                     _scanPumpActive = false;
