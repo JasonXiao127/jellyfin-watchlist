@@ -24,3 +24,15 @@ Thumbs.db
 
 # Agent/planning artifacts
 .opencode/
+
+# Release workflow byproducts
+/*.zip
+notes.md
+
+# Python and test tooling
+__pycache__/
+*.pyc
+TestResults/
+coverage/
+.env
+.env.*

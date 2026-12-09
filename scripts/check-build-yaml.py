@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Validate the plugin metadata in build.yaml.
+"""Validate the plugin metadata in build.yaml and its copies elsewhere.
 
-This intentionally checks only build.yaml. manifest.json is updated by the
-release workflow on a tag, so it is allowed to lag build.yaml while a version
-is still in development.
+Checks build.yaml syntax, then (when the repo files are present) cross-checks
+the copies that must agree with it: Directory.Build.props version, csproj
+framework and Jellyfin package version, the Plugin.cs GUID, and the config
+page plugin id. manifest.json is updated by the release workflow on a tag,
+so it is allowed to lag build.yaml while a version is still in development.
 """
 
 import re
@@ -17,6 +19,54 @@ except ImportError:
 
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+\.\d+$")
 GUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+GUID_IN_TEXT_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+
+
+def cross_check(root: Path, data: dict, errors: list[str]) -> None:
+    """Check the repo copies of version/guid/framework against build.yaml."""
+    version = str(data.get("version", ""))
+    target_abi = str(data.get("targetAbi", ""))
+    guid = str(data.get("guid", ""))
+
+    props = root / "Directory.Build.props"
+    if props.exists():
+        match = re.search(r"<Version>([^<]+)</Version>", props.read_text(encoding="utf-8"))
+        if match and match.group(1).strip() != version:
+            errors.append(
+                f"Directory.Build.props version '{match.group(1).strip()}' != build.yaml version '{version}'"
+            )
+
+    csproj = root / "Jellyfin.Plugin.Watchlist" / "Jellyfin.Plugin.Watchlist.csproj"
+    if csproj.exists():
+        text = csproj.read_text(encoding="utf-8")
+        framework = str(data.get("framework", ""))
+        match = re.search(r"<TargetFramework>([^<]+)</TargetFramework>", text)
+        if framework and match and match.group(1).strip() != framework:
+            errors.append(
+                f"csproj TargetFramework '{match.group(1).strip()}' != build.yaml framework '{framework}'"
+            )
+        match = re.search(r'PackageReference Include="Jellyfin\.Controller" Version="([^"]+)"', text)
+        if match:
+            pkg = match.group(1).strip()
+            # targetAbi has four parts (12.2.0.0); the package version has three (12.2.0).
+            if pkg != target_abi and f"{pkg}.0" != target_abi:
+                errors.append(
+                    f"csproj Jellyfin.Controller version '{pkg}' != build.yaml targetAbi '{target_abi}'"
+                )
+
+    plugin_cs = root / "Jellyfin.Plugin.Watchlist" / "Plugin.cs"
+    if plugin_cs.exists():
+        found = {g.lower() for g in GUID_IN_TEXT_RE.findall(plugin_cs.read_text(encoding="utf-8"))}
+        if guid.lower() not in found:
+            errors.append("Plugin.cs does not contain the build.yaml GUID")
+
+    config_page = root / "Jellyfin.Plugin.Watchlist" / "Configuration" / "configPage.html"
+    if config_page.exists():
+        match = re.search(r"pluginId\s*=\s*'([^']+)'", config_page.read_text(encoding="utf-8"))
+        if match and match.group(1).lower() != guid.lower():
+            errors.append(
+                f"configPage.html pluginId '{match.group(1)}' != build.yaml GUID '{guid}'"
+            )
 
 
 def main() -> None:
@@ -42,6 +92,17 @@ def main() -> None:
     artifacts = data.get("artifacts") or []
     if not any(str(name).lower().endswith(".dll") for name in artifacts):
         errors.append("artifacts must contain at least one .dll")
+
+    for field in ("name", "overview", "description", "changelog"):
+        if not str(data.get(field, "")).strip():
+            errors.append(f"{field} must not be empty")
+
+    # Repo root is the parent of scripts/ when this file lives in-tree;
+    # falls back to the build.yaml location's directory.
+    root = Path(__file__).resolve().parent.parent
+    if not (root / "Directory.Build.props").exists():
+        root = path.resolve().parent
+    cross_check(root, data, errors)
 
     if errors:
         for error in errors:

@@ -3,9 +3,9 @@
     "category": "General",
     "guid": "8b2cb734-efac-4399-8a1e-fe20e368a24a",
     "name": "Watchlist",
-    "description": "Watchlist treats each user's Jellyfin Favorites as their watchlist. When a favorited movie is marked played, or a favorited series reaches the configured completion rule, the plugin removes it from that user's Favorites. The plugin works with the native star button and Favorites page on every Jellyfin client.\n",
+    "description": "Watchlist treats each user's Jellyfin Favorites as their watchlist. When a favorited movie is marked played, a favorited series reaches the configured completion rule, or a favorited season is fully watched, the plugin removes it from that user's Favorites. Re-adding a removed item that is still fully watched starts a rewatch by clearing its played state. The plugin works with the native star button and Favorites page on every Jellyfin client.\n",
     "owner": "jason",
-    "overview": "Use Jellyfin Favorites as a watchlist and remove completed movies and series.",
+    "overview": "Use Jellyfin Favorites as a watchlist and remove completed movies, series, and seasons.",
     "versions": [
       {
         "checksum": "f601e17b94540c2deef6f90c2c57a12f",

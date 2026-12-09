@@ -65,7 +65,8 @@ the future — including announced future seasons that only have virtual or
 missing placeholders so far, as long as they carry a future premiere date.
 
 - The guard applies to **Ended + fully watched**, **Latest season watched**,
-  and favorited seasons. **Caught up** is exempt by design: it removes as soon
+  and favorited seasons (in every mode, including **Caught up**).
+  **Caught up** series removal is exempt by design: it removes as soon
   as the available episodes are watched, even mid-season.
 - When the guard blocks a removal, the item is baselined as complete for its
   aired content and no removal tombstone is written. The next aired episode
@@ -126,7 +127,8 @@ prevents it from treating every favorite as something to delete.
 - A new season or new episodes count as new content. Finishing that content can
   remove the series again.
 - Manually unfavoriting an item clears its tracking. Removal tombstones for
-  auto-removed items are kept so a later re-add can be distinguished.
+  auto-removed items are kept so a later re-add can be distinguished, and
+  expire after 90 days (pending rewatch resets never expire).
 - If a series is favorited and completed within the same few seconds, the
   favorite may be recorded after the completion and the series kept until new
   content arrives. Movies do not have this race: the favorite event itself
@@ -221,7 +223,11 @@ or disabling reconciliation mid-scan takes effect for the remaining items.
 Real-time events handle normal playback completion and manual “mark played”
 actions. A startup scan and a daily scheduled task catch missed events, metadata
 changes such as a series becoming `Ended` after it was watched, and items that
-were unfavorited while the server was down.
+were unfavorited while the server was down. Library changes (items added,
+updated, or removed by a scan) also trigger a delayed reconciliation after a
+quiet period. If playback/favorite events are ever dropped because the
+background queue is full, a forced reconciliation is scheduled so the
+transition is not lost, even when this setting is turned off.
 
 Run the scan on demand from **Dashboard → Scheduled Tasks → Watchlist cleanup**.
 The default trigger is daily at 03:00 local server time; the trigger can be
@@ -254,7 +260,9 @@ Use this for a local build or a release zip:
 2. Stop Jellyfin.
 3. Create a folder named `Watchlist` inside Jellyfin's plugin directory
    (usually `{data directory}/plugins/Watchlist/`).
-4. Copy `Jellyfin.Plugin.Watchlist.dll` into that folder.
+4. Copy `Jellyfin.Plugin.Watchlist.dll` into that folder. (The release zip
+   also contains a `meta.json`; repository installs use it, a manual install
+   only needs the DLL.)
 5. Restart Jellyfin.
 6. Open **Dashboard → Plugins** and confirm Watchlist is listed.
 
@@ -269,6 +277,11 @@ dotnet publish Jellyfin.Plugin.Watchlist/Jellyfin.Plugin.Watchlist.csproj \
 ```
 
 The publish output is the folder to copy into Jellyfin's plugin directory.
+
+CI also enforces `dotnet format --verify-no-changes`, build-metadata
+cross-checks (`scripts/check-build-yaml.py`), and a line-coverage floor, so
+run those locally before opening a PR if you touch formatting-adjacent code
+or release metadata.
 
 ## Notes and limitations
 
@@ -296,6 +309,46 @@ The publish output is the folder to copy into Jellyfin's plugin directory.
 - Upgrading to 0.3.0 migrates state.json to schema v2 (seasons + tombstones).
   Existing season favorites are kept once as already complete, then tracked.
   Items removed before the upgrade have no tombstones and will not reset retroactively.
+- If you unfavorite everything while the server (or plugin) is down and then
+  re-favorite an already-played item before the first scan after startup, a
+  stale pre-downtime baseline can be resurrected and the item removed.
+  Unfavoriting while the plugin is running is not affected.
+
+## Troubleshooting
+
+Plugin decisions are logged under the `Watchlist` logger in the Jellyfin
+server log (**Dashboard → Logs**). Useful filters: `Watchlist:` for normal
+operations, `Watchlist dry run:` in test mode, and the reconciliation summary
+line (`reconciliation finished`) printed at the end of every completed scan.
+
+**"Why wasn't this removed?" checklist:**
+
+- It was already complete when you starred it. Only a completion
+  *transition* removes an item; star it before watching, or start a rewatch
+  by re-adding a plugin-removed item (see Rewatch reset above).
+- Test mode is on: removals are only logged.
+- **Run startup and daily reconciliation** is off and the completion event
+  was missed; re-enable it and run the Watchlist cleanup task.
+- The item (or its series, for seasons) carries the exempt tag.
+- In **Ended + fully watched** mode the series status is missing or not
+  `Ended`; enable **Treat a missing series status as ended** or switch mode.
+- The airing guard is keeping it: search the log for "still airing" or
+  "could not verify the airing state".
+- Automatic removal for that item type is turned off.
+
+**Resetting tracking state:** stop Jellyfin and delete
+`{data directory}/data/watchlist/state.json` (and `state.json.bak` if present).
+Favorites themselves are untouched; every favorite is then treated as a
+first sighting and already-complete items are kept.
+
+**Downgrading:** 0.3.0 writes state schema v2. Do not downgrade below 0.3.0
+against a v2 state file without deleting it first (see above), or the older
+plugin may discard or misread the tracking state.
+
+**Uninstalling:** remove the plugin (Dashboard → Plugins → Watchlist →
+Uninstall, or delete its folder under `{data directory}/plugins/`). Favorites
+and played state are left exactly as they are; optionally delete
+`{data directory}/data/watchlist/` to remove the tracking state too.
 
 ## License
 
