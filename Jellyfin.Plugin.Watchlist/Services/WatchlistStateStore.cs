@@ -27,6 +27,7 @@ public sealed class WatchlistStateStore
     private readonly string _filePath;
     private readonly ILogger<WatchlistStateStore> _logger;
     private readonly object _sync = new();
+    private readonly object _saveSync = new();
 
     private WatchlistState? _state;
     private bool _loaded;
@@ -57,6 +58,7 @@ public sealed class WatchlistStateStore
     {
         ArgumentNullException.ThrowIfNull(optionsSignature);
 
+        string? json = null;
         lock (_sync)
         {
             var state = EnsureLoadedLocked();
@@ -87,7 +89,14 @@ public sealed class WatchlistStateStore
             }
 
             state.OptionsSignature = optionsSignature;
-            SaveLocked();
+            state.SchemaVersion = CurrentSchemaVersion;
+            json = JsonSerializer.Serialize(state, JsonOptions);
+        }
+
+        // Write outside the lock so disk latency does not stall state access.
+        if (!WriteStateFile(json))
+        {
+            _logger.LogWarning("Watchlist: clearing series observations could not be persisted; changes remain in memory only.");
         }
     }
 
@@ -297,6 +306,10 @@ public sealed class WatchlistStateStore
     {
         ArgumentNullException.ThrowIfNull(exists);
 
+        // Probe existence outside the lock: the callback is a library-manager
+        // database lookup, and holding _sync across it stalls every state
+        // read/write behind database latency.
+        List<Guid> ids;
         lock (_sync)
         {
             var user = FindUserLocked(userId);
@@ -305,12 +318,29 @@ public sealed class WatchlistStateStore
                 return;
             }
 
-            foreach (var key in user.Removed.Keys.ToList())
+            ids = user.Removed.Keys
+                .Where(key => Guid.TryParseExact(key, "N", out _))
+                .Select(key => Guid.ParseExact(key, "N"))
+                .ToList();
+        }
+
+        var missing = ids.Where(id => !exists(id)).ToList();
+        if (missing.Count == 0)
+        {
+            return;
+        }
+
+        lock (_sync)
+        {
+            var user = FindUserLocked(userId);
+            if (user is null)
             {
-                if (Guid.TryParseExact(key, "N", out var id) && !exists(id))
-                {
-                    user.Removed.Remove(key);
-                }
+                return;
+            }
+
+            foreach (var id in missing)
+            {
+                user.Removed.Remove(Key(id));
             }
         }
     }
@@ -469,6 +499,12 @@ public sealed class WatchlistStateStore
         // An empty favorites result usually means the query ran before the
         // library was ready, not that the user unfavorited everything. Never
         // wipe observations in that case; the next non-empty scan prunes.
+        // Accepted tradeoff: unfavoriting everything while the plugin was
+        // down and re-favoriting an already-played item before the first
+        // scan can resurrect a stale pre-downtime baseline. The event path
+        // cannot see that history either, so this needs a downtime marker
+        // in the state file to fix properly; until then it is documented
+        // here and in the README limitations.
         if (favoriteMovieIds.Count == 0 && favoriteSeriesIds.Count == 0 && (favoriteSeasonIds is null || favoriteSeasonIds.Count == 0))
         {
             _logger.LogWarning("Watchlist: favorites query returned no items; skipping prune without changing state.");
@@ -542,9 +578,115 @@ public sealed class WatchlistStateStore
     /// <returns><c>true</c> when the state was written; <c>false</c> when it remains only in memory.</returns>
     public bool Save()
     {
-        lock (_sync)
+        string json;
+        try
         {
-            return SaveLocked();
+            lock (_sync)
+            {
+                var state = EnsureLoadedLocked();
+                state.SchemaVersion = CurrentSchemaVersion;
+                json = JsonSerializer.Serialize(state, JsonOptions);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (IsTransientSaveFailure(ex))
+        {
+            // Load failures surface as false (not an exception) so callers
+            // can log and continue with in-memory-only state.
+            _logger.LogError(ex, "Watchlist: failed to load state before saving to {Path}; changes remain in memory only.", _filePath);
+            return false;
+        }
+
+        // Disk I/O happens outside the lock so a slow write does not stall
+        // every state read/write behind it.
+        return WriteStateFile(json);
+    }
+
+    private bool WriteStateFile(string json)
+    {
+        // Serialize writers: concurrent saves share one temp path (and the
+        // .bak copy), so the write section itself must be exclusive even
+        // though serialization happens outside the state lock.
+        lock (_saveSync)
+        {
+            return WriteStateFileLocked(json);
+        }
+    }
+
+    private bool WriteStateFileLocked(string json)
+    {
+        const int maxAttempts = 2;
+        var tempPath = _filePath + ".tmp";
+
+        for (var attempt = 1; attempt <= maxAttempts; attempt++)
+        {
+            try
+            {
+                Directory.CreateDirectory(_directory);
+
+                using (var stream = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    var bytes = System.Text.Encoding.UTF8.GetBytes(json);
+                    stream.Write(bytes, 0, bytes.Length);
+
+                    // Flush to disk before the rename so a crash cannot
+                    // leave a zero-length state file behind the move.
+                    stream.Flush(flushToDisk: true);
+                }
+
+                // Keep the last known-good copy next to the state file; the
+                // next load recovers from it if state.json is corrupt. Never
+                // copy a corrupt main file over a good backup (that happens
+                // on the first save after backup recovery, when the corrupt
+                // original is still in place).
+                if (File.Exists(_filePath) && StateFileParses())
+                {
+                    File.Copy(_filePath, _filePath + ".bak", overwrite: true);
+                }
+
+                File.Move(tempPath, _filePath, overwrite: true);
+                return true;
+            }
+            catch (OperationCanceledException)
+            {
+                DeleteTempFile(tempPath);
+                throw;
+            }
+            catch (Exception ex) when (IsTransientSaveFailure(ex) && attempt < maxAttempts)
+            {
+                DeleteTempFile(tempPath);
+                _logger.LogWarning(
+                    ex,
+                    "Watchlist: transient failure saving state to {Path}; retrying once.",
+                    _filePath);
+            }
+            catch (Exception ex)
+            {
+                DeleteTempFile(tempPath);
+                _logger.LogError(
+                    ex,
+                    "Watchlist: failed to save state to {Path}; in-memory changes could not be persisted.",
+                    _filePath);
+                return false;
+            }
+        }
+
+        return false;
+    }
+
+    private bool StateFileParses()
+    {
+        try
+        {
+            var json = File.ReadAllText(_filePath);
+            return JsonSerializer.Deserialize<WatchlistState>(json, JsonOptions) is not null;
+        }
+        catch (Exception)
+        {
+            return false;
         }
     }
 
@@ -560,14 +702,63 @@ public sealed class WatchlistStateStore
             return _state!;
         }
 
+        string? json;
         try
         {
-            if (File.Exists(_filePath))
+            // Read directly instead of gating on File.Exists: Exists also
+            // returns false on access/share errors, which would silently
+            // treat an unreadable state file as empty and later overwrite it.
+            using var stream = File.OpenRead(_filePath);
+            using var reader = new StreamReader(stream);
+            json = reader.ReadToEnd();
+        }
+        catch (FileNotFoundException)
+        {
+            json = null;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            json = null;
+        }
+        catch (IOException ex)
+        {
+            // Transient read failure (lock, antivirus, network path): do not
+            // mark loaded and do not overwrite the file. The caller sees an
+            // exception and can retry on the next event or scan.
+            _logger.LogWarning(ex, "Watchlist: failed to load state from {Path}; will retry.", _filePath);
+            throw;
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            _logger.LogWarning(ex, "Watchlist: failed to load state from {Path}; will retry.", _filePath);
+            throw;
+        }
+
+        if (json is not null)
+        {
+            WatchlistState? state = null;
+            try
             {
-                var json = File.ReadAllText(_filePath);
-                var state = JsonSerializer.Deserialize<WatchlistState>(json, JsonOptions);
-                if (state is not null
-                    && (state.SchemaVersion == CurrentSchemaVersion || state.SchemaVersion == MinimumSupportedSchemaVersion))
+                state = JsonSerializer.Deserialize<WatchlistState>(json, JsonOptions);
+            }
+            catch (JsonException ex)
+            {
+                // Corrupt JSON: preserve the file and recover from the
+                // last-known-good backup when one parses.
+                PreserveCorruptFileLocked();
+                _logger.LogWarning(ex, "Watchlist: failed to parse state at {Path}; attempting backup recovery.", _filePath);
+                state = TryLoadBackupLocked();
+                if (state is not null)
+                {
+                    _state = state;
+                    _loaded = true;
+                    return _state;
+                }
+            }
+
+            if (state is not null)
+            {
+                if (state.SchemaVersion == CurrentSchemaVersion || state.SchemaVersion == MinimumSupportedSchemaVersion)
                 {
                     // Migrate v1 (movies + series only) to v2.
                     if (state.SchemaVersion == MinimumSupportedSchemaVersion)
@@ -587,27 +778,14 @@ public sealed class WatchlistStateStore
                 _logger.LogWarning(
                     "Watchlist: ignoring state file with unsupported schema version at {Path}.",
                     _filePath);
+                var backup = TryLoadBackupLocked();
+                if (backup is not null)
+                {
+                    _state = backup;
+                    _loaded = true;
+                    return _state;
+                }
             }
-        }
-        catch (JsonException ex)
-        {
-            // Corrupt JSON: preserve the file and start fresh so one bad write
-            // does not poison every future load.
-            PreserveCorruptFileLocked();
-            _logger.LogWarning(ex, "Watchlist: failed to parse state at {Path}; starting fresh.", _filePath);
-        }
-        catch (IOException ex)
-        {
-            // Transient read failure (lock, antivirus, network path): do not
-            // mark loaded and do not overwrite the file. The caller sees an
-            // exception and can retry on the next event or scan.
-            _logger.LogWarning(ex, "Watchlist: failed to load state from {Path}; will retry.", _filePath);
-            throw;
-        }
-        catch (UnauthorizedAccessException ex)
-        {
-            _logger.LogWarning(ex, "Watchlist: failed to load state from {Path}; will retry.", _filePath);
-            throw;
         }
 
         _state = new WatchlistState();
@@ -615,14 +793,63 @@ public sealed class WatchlistStateStore
         return _state;
     }
 
+    private WatchlistState? TryLoadBackupLocked()
+    {
+        var backupPath = _filePath + ".bak";
+        try
+        {
+            var json = File.ReadAllText(backupPath);
+            var state = JsonSerializer.Deserialize<WatchlistState>(json, JsonOptions);
+            if (state is not null
+                && (state.SchemaVersion == CurrentSchemaVersion || state.SchemaVersion == MinimumSupportedSchemaVersion))
+            {
+                if (state.SchemaVersion == MinimumSupportedSchemaVersion)
+                {
+                    state.SchemaVersion = CurrentSchemaVersion;
+                }
+
+                Normalize(state);
+                _logger.LogWarning("Watchlist: recovered state from backup at {Path}.", backupPath);
+                return state;
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Watchlist: backup state at {Path} could not be loaded.", backupPath);
+        }
+
+        return null;
+    }
+
     private void PreserveCorruptFileLocked()
     {
         try
         {
-            if (File.Exists(_filePath))
+            // Copy (not move) to a unique sibling so a second corruption in
+            // the same second cannot collide, and cap retained backups.
+            if (!File.Exists(_filePath))
             {
-                var backup = _filePath + ".corrupt-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture);
-                File.Move(_filePath, backup);
+                return;
+            }
+
+            var backup = _filePath + ".corrupt-"
+                + DateTime.UtcNow.ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture)
+                + "-" + Guid.NewGuid().ToString("N");
+            File.Copy(_filePath, backup, overwrite: false);
+
+            var backups = Directory.EnumerateFiles(_directory, "state.json.corrupt-*")
+                .OrderByDescending(path => path, StringComparer.Ordinal)
+                .ToList();
+            foreach (var old in backups.Skip(5))
+            {
+                try
+                {
+                    File.Delete(old);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(ex, "Watchlist: failed to delete old corrupt state backup {Path}.", old);
+                }
             }
         }
         catch (Exception ex)
@@ -631,9 +858,10 @@ public sealed class WatchlistStateStore
         }
     }
 
-    private static void Normalize(WatchlistState state)
+    private void Normalize(WatchlistState state)
     {
         state.Users ??= new Dictionary<string, UserWatchState>();
+        state.Users = Rekey(state.Users);
 
         // Drop null user entries left by hand edits or partial corruption
         // instead of failing on every later access.
@@ -648,6 +876,11 @@ public sealed class WatchlistStateStore
             user.Series ??= new Dictionary<string, SeriesWatchState>();
             user.Seasons ??= new Dictionary<string, SeasonWatchState>();
             user.Removed ??= new Dictionary<string, RemovedWatchEntry>();
+
+            user.Movies = Rekey(user.Movies);
+            user.Series = Rekey(user.Series);
+            user.Seasons = Rekey(user.Seasons);
+            user.Removed = Rekey(user.Removed);
 
             foreach (var key in user.Movies.Keys.Where(key => user.Movies[key] is null).ToList())
             {
@@ -686,6 +919,30 @@ public sealed class WatchlistStateStore
         }
     }
 
+    private Dictionary<string, TValue> Rekey<TValue>(Dictionary<string, TValue> entries)
+    {
+        // Keys are only ever written in "N" format. Re-key hand-edited
+        // uppercase/dashed ids so the entry is not orphaned next to a new
+        // lowercase entry for the same user/item (which nothing would prune).
+        var result = new Dictionary<string, TValue>(entries.Count);
+        foreach (var (key, value) in entries)
+        {
+            if (!Guid.TryParse(key, out var id))
+            {
+                _logger.LogWarning("Watchlist: dropping state entry with unparsable id '{Key}'.", key);
+                continue;
+            }
+
+            var normalized = Key(id);
+            if (!result.ContainsKey(normalized))
+            {
+                result[normalized] = value;
+            }
+        }
+
+        return result;
+    }
+
     private UserWatchState? FindUserLocked(Guid userId)
     {
         var state = EnsureLoadedLocked();
@@ -703,50 +960,6 @@ public sealed class WatchlistStateStore
         }
 
         return user;
-    }
-
-    private bool SaveLocked()
-    {
-        const int maxAttempts = 2;
-        var tempPath = _filePath + ".tmp";
-
-        for (var attempt = 1; attempt <= maxAttempts; attempt++)
-        {
-            try
-            {
-                var state = EnsureLoadedLocked();
-                state.SchemaVersion = CurrentSchemaVersion;
-                Directory.CreateDirectory(_directory);
-
-                File.WriteAllText(tempPath, JsonSerializer.Serialize(state, JsonOptions));
-                File.Move(tempPath, _filePath, overwrite: true);
-                return true;
-            }
-            catch (OperationCanceledException)
-            {
-                DeleteTempFile(tempPath);
-                throw;
-            }
-            catch (Exception ex) when (IsTransientSaveFailure(ex) && attempt < maxAttempts)
-            {
-                DeleteTempFile(tempPath);
-                _logger.LogWarning(
-                    ex,
-                    "Watchlist: transient failure saving state to {Path}; retrying once.",
-                    _filePath);
-            }
-            catch (Exception ex)
-            {
-                DeleteTempFile(tempPath);
-                _logger.LogError(
-                    ex,
-                    "Watchlist: failed to save state to {Path}; in-memory changes could not be persisted.",
-                    _filePath);
-                return false;
-            }
-        }
-
-        return false;
     }
 
     private static bool IsTransientSaveFailure(Exception ex)

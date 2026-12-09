@@ -171,19 +171,6 @@ public sealed class WatchlistStateStoreTests : IDisposable
     }
 
     [Fact]
-    public void CorruptStateFile_IsPreservedNotOverwritten()
-    {
-        Directory.CreateDirectory(Path.Combine(_root, "watchlist"));
-        var path = Path.Combine(_root, "watchlist", "state.json");
-        File.WriteAllText(path, "{not valid json");
-
-        var store = CreateStore();
-        store.EnsureOptions("A");
-
-        Assert.True(File.Exists(path) || Directory.GetFiles(Path.Combine(_root, "watchlist"), "state.json.corrupt-*").Length == 1);
-    }
-
-    [Fact]
     public void RemoveItem_RemovesMovieAndSeriesObservations()
     {
         var userId = Guid.NewGuid();
@@ -312,10 +299,16 @@ public sealed class WatchlistStateStoreTests : IDisposable
         var userId = Guid.NewGuid();
         var movieId = Guid.NewGuid();
         var dir = Path.Combine(_root, "watchlist");
-        Directory.CreateDirectory(Path.Combine(dir, "state.json"));
 
         var store = CreateStore();
         store.SetMoviePlayed(userId, movieId, true);
+        Assert.True(store.Save());
+
+        // Replace the state file with a directory after a successful save:
+        // state is already loaded, so the next Save must fail at write time.
+        var statePath = Path.Combine(dir, "state.json");
+        File.Delete(statePath);
+        Directory.CreateDirectory(statePath);
 
         var saved = store.Save();
 
@@ -328,9 +321,15 @@ public sealed class WatchlistStateStoreTests : IDisposable
     public void Save_WhenTargetIsDirectory_LogsFailure()
     {
         var dir = Path.Combine(_root, "watchlist");
-        Directory.CreateDirectory(Path.Combine(dir, "state.json"));
         var logger = new RecordingLogger<WatchlistStateStore>();
         var store = new WatchlistStateStore(_root, logger);
+        store.SetMoviePlayed(Guid.NewGuid(), Guid.NewGuid(), true);
+        Assert.True(store.Save());
+
+        var statePath = Path.Combine(dir, "state.json");
+        File.Delete(statePath);
+        Directory.CreateDirectory(statePath);
+        logger.Messages.Clear();
 
         var saved = store.Save();
 
@@ -358,7 +357,8 @@ public sealed class WatchlistStateStoreTests : IDisposable
         var recentId = Guid.NewGuid();
         var pendingId = Guid.NewGuid();
         var userKey = userId.ToString("N");
-        var recent = DateTime.UtcNow.AddDays(-1).ToString("O", System.Globalization.CultureInfo.InvariantCulture);
+        var now = new DateTime(2026, 10, 21, 0, 0, 0, DateTimeKind.Utc);
+        var recent = now.AddDays(-1).ToString("O", System.Globalization.CultureInfo.InvariantCulture);
 
         Directory.CreateDirectory(Path.Combine(_root, "watchlist"));
         File.WriteAllText(
@@ -394,7 +394,7 @@ public sealed class WatchlistStateStoreTests : IDisposable
         var store = CreateStore();
         store.EnsureOptions("A");
 
-        var pruned = store.PruneExpiredTombstones(userId, DateTime.UtcNow);
+        var pruned = store.PruneExpiredTombstones(userId, now);
 
         Assert.Equal(1, pruned);
         Assert.Null(store.GetRemoved(userId, oldId));
@@ -402,6 +402,126 @@ public sealed class WatchlistStateStoreTests : IDisposable
         var pending = store.GetRemoved(userId, pendingId);
         Assert.NotNull(pending);
         Assert.True(pending.PendingReset);
+    }
+
+    [Fact]
+    public void RemoveDeletedItem_ClearsTombstone_RemoveItemKeepsIt()
+    {
+        var userId = Guid.NewGuid();
+        var itemId = Guid.NewGuid();
+
+        var store = CreateStore();
+        store.EnsureOptions("A");
+        store.SetRemoved(userId, itemId, "Movie");
+        store.RemoveItem(userId, itemId);
+        Assert.NotNull(store.GetRemoved(userId, itemId));
+
+        store.RemoveDeletedItem(userId, itemId);
+        Assert.Null(store.GetRemoved(userId, itemId));
+    }
+
+    [Fact]
+    public void RemoveUser_RemovesAllObservationsAndTombstones()
+    {
+        var userId = Guid.NewGuid();
+        var movieId = Guid.NewGuid();
+        var seriesId = Guid.NewGuid();
+
+        var store = CreateStore();
+        store.EnsureOptions("A");
+        store.SetMoviePlayed(userId, movieId, true);
+        store.SetSeriesObservation(userId, seriesId, new SeriesObservation(true, 3, 1));
+        store.SetRemoved(userId, movieId, "Movie");
+
+        store.RemoveUser(userId);
+
+        Assert.Null(store.GetMoviePlayed(userId, movieId));
+        Assert.Null(store.GetSeriesObservation(userId, seriesId));
+        Assert.Null(store.GetRemoved(userId, movieId));
+    }
+
+    [Fact]
+    public void CorruptStateFile_RecoversFromLastKnownGoodBackup()
+    {
+        var userId = Guid.NewGuid();
+        var firstMovie = Guid.NewGuid();
+        var secondMovie = Guid.NewGuid();
+        var dir = Path.Combine(_root, "watchlist");
+
+        var first = CreateStore();
+        first.EnsureOptions("A");
+        first.SetMoviePlayed(userId, firstMovie, true);
+        Assert.True(first.Save());
+        first.SetMoviePlayed(userId, secondMovie, false);
+        Assert.True(first.Save());
+
+        // The .bak copy holds the state before the second movie was added.
+        Assert.True(File.Exists(Path.Combine(dir, "state.json.bak")));
+        File.WriteAllText(Path.Combine(dir, "state.json"), "{corrupt");
+
+        var recovered = CreateStore();
+        recovered.EnsureOptions("A");
+
+        Assert.True(recovered.GetMoviePlayed(userId, firstMovie));
+        Assert.Null(recovered.GetMoviePlayed(userId, secondMovie));
+        Assert.NotEmpty(Directory.GetFiles(dir, "state.json.corrupt-*"));
+    }
+
+    [Fact]
+    public void UppercaseGuidKeys_AreRekeyedOnLoad()
+    {
+        var userId = Guid.NewGuid();
+        var movieId = Guid.NewGuid();
+
+        Directory.CreateDirectory(Path.Combine(_root, "watchlist"));
+        File.WriteAllText(
+            Path.Combine(_root, "watchlist", "state.json"),
+            $$"""
+            {
+              "SchemaVersion": 2,
+              "OptionsSignature": "A",
+              "Users": {
+                "{{userId.ToString("N").ToUpperInvariant()}}": {
+                  "Movies": {
+                    "{{movieId.ToString("N").ToUpperInvariant()}}": { "Played": true }
+                  }
+                }
+              }
+            }
+            """);
+
+        var store = CreateStore();
+        store.EnsureOptions("A");
+
+        Assert.True(store.GetMoviePlayed(userId, movieId));
+    }
+
+    [Fact]
+    public void ConcurrentSetGetSave_RemainsConsistent()
+    {
+        var store = CreateStore();
+        store.EnsureOptions("A");
+        var userId = Guid.NewGuid();
+        var movieIds = Enumerable.Range(0, 64).Select(_ => Guid.NewGuid()).ToArray();
+
+        Parallel.ForEach(movieIds, movieId =>
+        {
+            store.SetMoviePlayed(userId, movieId, true);
+            Assert.True(store.GetMoviePlayed(userId, movieId));
+            store.Save();
+        });
+
+        Assert.True(store.Save());
+        foreach (var movieId in movieIds)
+        {
+            Assert.True(store.GetMoviePlayed(userId, movieId));
+        }
+
+        var reloaded = CreateStore();
+        foreach (var movieId in movieIds)
+        {
+            Assert.True(reloaded.GetMoviePlayed(userId, movieId));
+        }
     }
 
     private sealed class RecordingLogger<T> : ILogger<T>
