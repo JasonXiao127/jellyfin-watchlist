@@ -403,6 +403,104 @@ public sealed class WatchlistServiceSafetyTests : IDisposable
         Assert.True(harness.Store.GetMoviePlayed(secondUser.Id, movieId));
     }
 
+    [Fact]
+    public async Task ForcedReconcile_WithReconciliationDisabled_StillRemoves()
+    {
+        // Queue-drop rescue path: a forced scan must process items even when
+        // reconciliation is disabled (previously RefreshOptionsForScan
+        // aborted it on the first item, making the rescue inert).
+        var userId = Guid.NewGuid();
+        var movieId = Guid.NewGuid();
+        var movie = new Movie { Id = movieId, Name = "Forced scan" };
+        var saveCalls = 0;
+        var harness = CreateHarness(
+            userId,
+            [movie],
+            _ => new UserItemData { Key = "0", Played = true, IsFavorite = true },
+            () => saveCalls++,
+            configureConfig: config => config.EnableReconciliation = false);
+        harness.Store.SetMoviePlayed(harness.User.Id, movieId, false);
+
+        await harness.Service.ReconcileAsync(progress: null, CancellationToken.None);
+
+        Assert.Equal(0, saveCalls);
+        Assert.Null(harness.Store.GetRemoved(harness.User.Id, movieId));
+
+        await harness.Service.ReconcileAsync(
+            progress: null,
+            CancellationToken.None,
+            forceReconcile: true);
+
+        Assert.Equal(1, saveCalls);
+        Assert.NotNull(harness.Store.GetRemoved(harness.User.Id, movieId));
+    }
+
+    [Fact]
+    public async Task SeriesReadd_PostEvaluationFailure_PreservesTombstone()
+    {
+        // The non-reset re-add branch must evaluate before dropping the
+        // tombstone: when the post-check evaluation throws, both the
+        // tombstone and the (absent) baseline must survive for a later retry.
+        var userId = Guid.NewGuid();
+        var seriesId = Guid.NewGuid();
+        var seasonId = Guid.NewGuid();
+        var playedEpisodeId = Guid.NewGuid();
+        var unplayedEpisodeId = Guid.NewGuid();
+        var series = new Series
+        {
+            Id = seriesId,
+            Name = "Re-add evaluation failure",
+            Status = SeriesStatus.Ended
+        };
+        Episode Episode(Guid id, string name) => new()
+        {
+            Id = id,
+            Name = name,
+            ParentId = seriesId,
+            SeasonId = seasonId,
+            SeriesId = seriesId,
+            IndexNumber = 1,
+            ParentIndexNumber = 1,
+            PremiereDate = DateTime.UtcNow.AddDays(-1)
+        };
+
+        var episodeQueries = 0;
+        var harness = CreateHarness(
+            userId,
+            [series],
+            item => item is Episode episode
+                ? new UserItemData { Key = "0", Played = episode.Id == playedEpisodeId, IsFavorite = false }
+                : new UserItemData { Key = "0", Played = false, IsFavorite = true },
+            () => { },
+            onItemsQuery: query =>
+            {
+                if (query.IncludeItemTypes is { Length: > 0 }
+                    && query.IncludeItemTypes.Contains(BaseItemKind.Episode)
+                    && ++episodeQueries >= 3)
+                {
+                    throw new IOException("episode read failed on post-check");
+                }
+
+                return null;
+            },
+            libraryItems: [Episode(playedEpisodeId, "E1"), Episode(unplayedEpisodeId, "E2")]);
+        harness.Store.SetRemoved(harness.User.Id, seriesId, "Series");
+
+        var change = new UserDataChange(
+            userId,
+            seriesId,
+            WatchlistItemKind.Series,
+            Guid.Empty,
+            Guid.Empty,
+            IsFavorite: true,
+            Played: false,
+            UserDataSaveReason.UpdateUserRating);
+        await harness.Service.HandleUserDataChangesAsync([change], CancellationToken.None);
+
+        Assert.NotNull(harness.Store.GetRemoved(harness.User.Id, seriesId));
+        Assert.Null(harness.Store.GetSeriesObservation(harness.User.Id, seriesId));
+    }
+
     public void Dispose()
     {
         ResetPluginInstance();
