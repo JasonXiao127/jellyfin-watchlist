@@ -101,6 +101,33 @@ public sealed class UserDataChangeBatchSelectorTests
         Assert.Empty(UserDataChangeBatchSelector.Select([]));
     }
 
+    [Fact]
+    public void Select_UnplayBeforeReplay_KeepsBoth()
+    {
+        var unplay = Change(UserDataSaveReason.TogglePlayed, played: false);
+        var replay = Change(UserDataSaveReason.PlaybackFinished, played: true);
+
+        var selected = UserDataChangeBatchSelector.Select([unplay, replay]);
+
+        Assert.Collection(
+            selected,
+            change => Assert.Same(unplay, change),
+            change => Assert.Same(replay, change));
+    }
+
+    [Fact]
+    public void Select_LatestUnplaySupersedesEarlierUnplay()
+    {
+        var play = Change(UserDataSaveReason.PlaybackFinished, played: true);
+        var firstUnplay = Change(UserDataSaveReason.TogglePlayed, played: false);
+        var secondUnplay = Change(UserDataSaveReason.TogglePlayed, played: false);
+
+        var selected = UserDataChangeBatchSelector.Select([play, firstUnplay, secondUnplay]);
+
+        Assert.Single(selected);
+        Assert.Same(secondUnplay, selected[0]);
+    }
+
     private static UserDataChange Change(
         UserDataSaveReason reason,
         bool played,

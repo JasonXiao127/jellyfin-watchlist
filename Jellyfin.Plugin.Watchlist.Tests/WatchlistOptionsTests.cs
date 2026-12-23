@@ -51,6 +51,9 @@ public sealed class WatchlistOptionsTests
     }
 
     [Theory]
+    [InlineData("0")]
+    [InlineData("1")]
+    [InlineData("2")]
     [InlineData("3")]
     [InlineData("99")]
     [InlineData("-1")]
@@ -129,6 +132,33 @@ public sealed class WatchlistOptionsTests
         });
 
         Assert.NotEqual(first.Signature, second.Signature);
+    }
+
+    [Theory]
+    [InlineData("caughtup", CompletionMode.CaughtUp)]
+    [InlineData("LATESTSEASONWATCHED", CompletionMode.LatestSeasonWatched)]
+    [InlineData("endedandfullywatched", CompletionMode.EndedAndFullyWatched)]
+    public void From_ParsesCompletionModeCaseInsensitively(string mode, CompletionMode expected)
+    {
+        var config = new PluginConfiguration { CompletionMode = mode };
+
+        var options = WatchlistOptions.From(config);
+
+        Assert.Equal(expected, options.Mode);
+    }
+
+    [Fact]
+    public void From_InvalidCompletionMode_SanitizesNewlinesInWarning()
+    {
+        var config = new PluginConfiguration { CompletionMode = "Bad\nMode\rX" };
+        string? warning = null;
+
+        var options = WatchlistOptions.From(config, message => warning = message);
+
+        Assert.Equal(CompletionMode.EndedAndFullyWatched, options.Mode);
+        Assert.NotNull(warning);
+        Assert.DoesNotContain("\n", warning, StringComparison.Ordinal);
+        Assert.DoesNotContain("\r", warning, StringComparison.Ordinal);
     }
 
     [Fact]

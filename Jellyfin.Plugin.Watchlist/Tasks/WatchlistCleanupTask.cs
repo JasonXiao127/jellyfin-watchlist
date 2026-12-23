@@ -27,7 +27,7 @@ public sealed class WatchlistCleanupTask : IScheduledTask
 
     /// <inheritdoc />
     public string Description =>
-        "Removes completed movies and series from user Favorites according to the Watchlist settings.";
+        "Removes completed movies, series, and seasons from user Favorites according to the Watchlist settings.";
 
     /// <inheritdoc />
     public string Category => "Library";

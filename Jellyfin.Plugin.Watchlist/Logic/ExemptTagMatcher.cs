@@ -18,7 +18,8 @@ public static class ExemptTagMatcher
             return false;
         }
 
+        var wanted = exemptTag.Trim();
         return tags.Any(tag =>
-            string.Equals(tag, exemptTag, StringComparison.OrdinalIgnoreCase));
+            string.Equals(tag?.Trim(), wanted, StringComparison.OrdinalIgnoreCase));
     }
 }

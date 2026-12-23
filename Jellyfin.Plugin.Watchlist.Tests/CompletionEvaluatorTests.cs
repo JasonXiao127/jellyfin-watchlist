@@ -265,13 +265,47 @@ public sealed class CompletionEvaluatorTests
     [Fact]
     public void Fingerprint_DiffersWhenEpisodeReplaced()
     {
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+        var replaced = Guid.NewGuid();
+
+        var original = Evaluate(
+            CompletionMode.CaughtUp,
+            isEnded: true,
+            Episode(1, played: true, id: first),
+            Episode(1, played: true, id: second));
+        var withReplacement = Evaluate(
+            CompletionMode.CaughtUp,
+            isEnded: true,
+            Episode(1, played: true, id: first),
+            Episode(1, played: true, id: replaced));
+
+        Assert.NotEqual(string.Empty, original.ContentFingerprint);
+        Assert.NotEqual(original.ContentFingerprint, withReplacement.ContentFingerprint);
+    }
+
+    [Fact]
+    public void NullPremiereDate_CountsAsAired()
+    {
         var result = Evaluate(
             CompletionMode.CaughtUp,
             isEnded: true,
-            Episode(1, played: true, id: Guid.NewGuid()),
-            Episode(1, played: true, id: Guid.NewGuid()));
+            new EpisodeSnapshot(1, null, IsMissing: false, Played: true, Guid.NewGuid()));
 
-        Assert.NotEqual(string.Empty, result.ContentFingerprint);
+        Assert.True(result.IsComplete);
+        Assert.Equal(1, result.EpisodeCount);
+    }
+
+    [Fact]
+    public void PremiereExactlyNow_CountsAsAired()
+    {
+        var result = Evaluate(
+            CompletionMode.CaughtUp,
+            isEnded: true,
+            Episode(1, played: true, premiereDate: Now));
+
+        Assert.True(result.IsComplete);
+        Assert.Equal(1, result.EpisodeCount);
     }
 
     private static CompletionResult Evaluate(

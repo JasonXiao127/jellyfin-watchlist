@@ -33,11 +33,22 @@ public sealed record SeriesSnapshot(
 /// <param name="EpisodeCount">The number of eligible episodes considered.</param>
 /// <param name="LatestSeasonNumber">The latest season number considered.</param>
 /// <param name="ContentFingerprint">A stable fingerprint of the considered episode ids, or empty when unknown.</param>
+/// <param name="IsUnknown">Whether the evaluation failed and the real state is unknown. Unknown results must never overwrite a baseline or tombstone.</param>
 public sealed record CompletionResult(
     bool IsComplete,
     int EpisodeCount,
     int LatestSeasonNumber,
-    string ContentFingerprint = "");
+    string ContentFingerprint = "",
+    bool IsUnknown = false)
+{
+    /// <summary>
+    /// Creates an unknown result for a failed evaluation.
+    /// </summary>
+    /// <param name="latestSeasonNumber">The season number being evaluated.</param>
+    /// <returns>The unknown result.</returns>
+    public static CompletionResult Unknown(int latestSeasonNumber) =>
+        new(false, 0, latestSeasonNumber, string.Empty, IsUnknown: true);
+}
 
 /// <summary>
 /// Applies the configured watchlist completion rules. This type is deliberately
