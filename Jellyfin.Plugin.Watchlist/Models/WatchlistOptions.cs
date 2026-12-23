@@ -11,6 +11,7 @@ namespace Jellyfin.Plugin.Watchlist.Models;
 /// <param name="AutoRemoveMovies">Whether played favorites are removed.</param>
 /// <param name="AutoRemoveSeries">Whether completed series favorites are removed.</param>
 /// <param name="AutoRemoveSeasons">Whether fully watched season favorites are removed.</param>
+/// <param name="RemoveSeasonsWhenSeriesFavorited">Whether favorited seasons are removed when their series is added.</param>
 /// <param name="EnableRewatch">Whether re-adding a removed item clears its played state.</param>
 /// <param name="WaitForAiring">Whether complete but still-airing units stay until they finish airing.</param>
 /// <param name="ExemptTag">An optional tag that protects an item from removal.</param>
@@ -23,6 +24,7 @@ public sealed record WatchlistOptions(
     bool AutoRemoveMovies,
     bool AutoRemoveSeries,
     bool AutoRemoveSeasons,
+    bool RemoveSeasonsWhenSeriesFavorited,
     bool EnableRewatch,
     bool WaitForAiring,
     string ExemptTag,
@@ -64,6 +66,7 @@ public sealed record WatchlistOptions(
             config.AutoRemoveMovies,
             config.AutoRemoveSeries,
             config.AutoRemoveSeasons,
+            config.RemoveSeasonsWhenSeriesFavorited,
             config.EnableRewatch,
             config.WaitForAiring,
             (config.ExemptTag ?? string.Empty).Trim(),

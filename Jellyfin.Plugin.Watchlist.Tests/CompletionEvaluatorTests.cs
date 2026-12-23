@@ -329,6 +329,7 @@ public sealed class CompletionEvaluatorTests
             AutoRemoveMovies: true,
             AutoRemoveSeries: true,
             AutoRemoveSeasons: true,
+            RemoveSeasonsWhenSeriesFavorited: true,
             EnableRewatch: true,
             WaitForAiring: true,
             ExemptTag: "keep-favorite",

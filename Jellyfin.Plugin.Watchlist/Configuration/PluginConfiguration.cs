@@ -29,6 +29,11 @@ public class PluginConfiguration : BasePluginConfiguration
     public bool AutoRemoveSeasons { get; set; } = true;
 
     /// <summary>
+    /// Gets or sets a value indicating whether favorited seasons of a series are removed when the series is added to Favorites.
+    /// </summary>
+    public bool RemoveSeasonsWhenSeriesFavorited { get; set; } = true;
+
+    /// <summary>
     /// Gets or sets a value indicating whether complete but still-airing series
     /// and seasons stay in Favorites until their known future episodes air.
     /// Caught up mode is exempt. Defaults to <c>true</c> so old configuration

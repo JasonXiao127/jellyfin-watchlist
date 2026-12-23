@@ -1,7 +1,7 @@
 ---
 name: "Watchlist"
 guid: "8b2cb734-efac-4399-8a1e-fe20e368a24a"
-version: "0.3.0.0"
+version: "0.3.1.0"
 targetAbi: "12.2.0.0"
 framework: "net10.0"
 overview: "Use Jellyfin Favorites as a watchlist and remove completed movies, series, and seasons."
@@ -17,6 +17,11 @@ owner: "jason"
 artifacts:
   - "Jellyfin.Plugin.Watchlist.dll"
 changelog: >
+  0.3.1: Favorited seasons are automatically removed when their parent series is
+  added (new setting "Remove favorited seasons when their series is added",
+  default on). No rewatch tombstone is written and exempt seasons are untouched;
+  favoriting a specific season afterward is still allowed and not cleaned up by
+  later scans.
   0.3.0: Seasons are first-class watchlist entries with removal when fully watched.
   Re-adding an auto-removed movie, series, or season that is still fully watched
   starts a rewatch by clearing its played state (toggleable). New options: Remove

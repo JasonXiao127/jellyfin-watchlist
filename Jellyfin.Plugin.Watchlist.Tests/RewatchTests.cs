@@ -26,6 +26,7 @@ public sealed class RewatchTests : IDisposable
             AutoRemoveMovies: autoRemoveMovies,
             AutoRemoveSeries: autoRemoveSeries,
             AutoRemoveSeasons: autoRemoveSeasons,
+            RemoveSeasonsWhenSeriesFavorited: true,
             EnableRewatch: enableRewatch,
             WaitForAiring: true,
             ExemptTag: "keep-favorite",

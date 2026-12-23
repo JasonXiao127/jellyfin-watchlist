@@ -109,6 +109,19 @@
 
                     <div class="checkboxContainer checkboxContainer-withDescription">
                         <label class="emby-checkbox-label">
+                            <input id="RemoveSeasonsWhenSeriesFavorited" type="checkbox" is="emby-checkbox" />
+                            <span>Remove favorited seasons when their series is added</span>
+                        </label>
+                        <div class="fieldDescription">
+                            Starring a whole series automatically removes any already-favorited
+                            seasons of that series from Favorites (without writing a rewatch
+                            tombstone or touching exempt seasons). You can still favorite a
+                            specific season afterward without the cleanup scan removing it.
+                        </div>
+                    </div>
+
+                    <div class="checkboxContainer checkboxContainer-withDescription">
+                        <label class="emby-checkbox-label">
                             <input id="EnableRewatch" type="checkbox" is="emby-checkbox" />
                             <span>Start a rewatch when a removed item is re-added</span>
                         </label>
@@ -211,6 +224,7 @@
                     { id: 'AutoRemoveMovies', def: true },
                     { id: 'AutoRemoveSeries', def: true },
                     { id: 'AutoRemoveSeasons', def: true },
+                    { id: 'RemoveSeasonsWhenSeriesFavorited', def: true },
                     { id: 'WaitForAiring', def: true },
                     { id: 'EnableRewatch', def: true },
                     { id: 'ExcludeSpecials', def: true },

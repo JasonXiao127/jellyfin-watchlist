@@ -99,6 +99,40 @@ public sealed class WatchlistOptionsTests
     }
 
     [Fact]
+    public void From_DefaultsRemoveSeasonsWhenSeriesFavoritedToTrue()
+    {
+        var config = new PluginConfiguration();
+
+        var options = WatchlistOptions.From(config);
+
+        Assert.True(config.RemoveSeasonsWhenSeriesFavorited);
+        Assert.True(options.RemoveSeasonsWhenSeriesFavorited);
+    }
+
+    [Fact]
+    public void From_MapsRemoveSeasonsWhenSeriesFavorited()
+    {
+        var options = WatchlistOptions.From(new PluginConfiguration
+        {
+            RemoveSeasonsWhenSeriesFavorited = false
+        });
+
+        Assert.False(options.RemoveSeasonsWhenSeriesFavorited);
+    }
+
+    [Fact]
+    public void Signature_IgnoresRemoveSeasonsWhenSeriesFavorited()
+    {
+        var first = WatchlistOptions.From(new PluginConfiguration());
+        var second = WatchlistOptions.From(new PluginConfiguration
+        {
+            RemoveSeasonsWhenSeriesFavorited = false
+        });
+
+        Assert.Equal(first.Signature, second.Signature);
+    }
+
+    [Fact]
     public void Signature_ChangesWithCompletionAffectingOptions()
     {
         var first = WatchlistOptions.From(new PluginConfiguration());

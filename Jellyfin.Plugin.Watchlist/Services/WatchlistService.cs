@@ -662,6 +662,13 @@ public sealed class WatchlistService : IDisposable
                 var current = EvaluateSeries(user, show, options, out var snapshots);
                 var observed = _stateStore.GetSeriesObservation(user.Id, show.Id);
 
+                if (observed is null
+                    && options.AutoRemoveSeries
+                    && options.RemoveSeasonsWhenSeriesFavorited)
+                {
+                    removed += RemoveFavoritedSeasonsForSeries(user, show, options);
+                }
+
                 if (RemovalPolicy.ShouldRemoveSeries(observed, current))
                 {
                     if (options.WaitForAiring)
@@ -946,18 +953,30 @@ public sealed class WatchlistService : IDisposable
         UserDataChange change,
         WatchlistOptions options)
     {
-        if (!options.AutoRemoveSeries || IsExempt(series, options))
+        var observed = _stateStore.GetSeriesObservation(user.Id, series.Id);
+        var hasTombstone = _stateStore.GetRemoved(user.Id, series.Id) is not null;
+        var seriesExempt = IsExempt(series, options);
+        var dirty = false;
+        if (!seriesExempt && (observed is null || hasTombstone) && options.RemoveSeasonsWhenSeriesFavorited)
+        {
+            if (RemoveFavoritedSeasonsForSeries(user, series, options) > 0)
+            {
+                dirty = true;
+            }
+        }
+
+        if (!options.AutoRemoveSeries || seriesExempt)
         {
             // A disabled type keeps its observations so re-enabling resumes
             // tracking; exempt items are still untracked while tagged.
-            if (IsExempt(series, options))
+            if (seriesExempt)
             {
                 _stateStore.RemoveSeries(user.Id, series.Id);
                 _stateStore.RemoveRemoved(user.Id, series.Id);
                 return true;
             }
 
-            return false;
+            return dirty;
         }
 
         if (TryResetSeriesOnReadd(user, series, options))
@@ -984,7 +1003,7 @@ public sealed class WatchlistService : IDisposable
 
             if (options.DryRun)
             {
-                return false;
+                return dirty;
             }
 
             if (RemovalPolicy.ShouldReplaceSeriesObservation(previous, rated))
@@ -993,11 +1012,11 @@ public sealed class WatchlistService : IDisposable
                 return true;
             }
 
-            return false;
+            return dirty;
         }
 
         var current = EvaluateSeries(user, series, options, out var snapshots);
-        var observed = _stateStore.GetSeriesObservation(user.Id, series.Id);
+        observed = _stateStore.GetSeriesObservation(user.Id, series.Id);
 
         if (observed is null)
         {
@@ -1009,7 +1028,7 @@ public sealed class WatchlistService : IDisposable
         {
             if (options.DryRun || !RemovalPolicy.ShouldReplaceSeriesObservation(observed, current))
             {
-                return false;
+                return dirty;
             }
 
             _stateStore.SetSeriesObservation(user.Id, series.Id, ToObservation(current));
@@ -1024,7 +1043,7 @@ public sealed class WatchlistService : IDisposable
                 if (options.DryRun)
                 {
                     LogDryRunButAiring(user, series, airing);
-                    return false;
+                    return dirty;
                 }
 
                 LogAiringKept(user, series, airing);
@@ -1036,19 +1055,19 @@ public sealed class WatchlistService : IDisposable
         if (options.DryRun)
         {
             LogWouldRemove(user, series);
-            return false;
+            return dirty;
         }
 
         if (!ConfirmRemovalStillWanted(user, series, options))
         {
-            return false;
+            return dirty;
         }
 
         if (!Unfavorite(user, series))
         {
             // Keep the baseline so a later event or scan retries. Do not create
             // a removal tombstone for a favorite that was not actually removed.
-            return false;
+            return dirty;
         }
 
         _stateStore.RemoveSeries(user.Id, series.Id);
@@ -1810,6 +1829,7 @@ public sealed class WatchlistService : IDisposable
             || fresh.AutoRemoveMovies != options.AutoRemoveMovies
             || fresh.AutoRemoveSeries != options.AutoRemoveSeries
             || fresh.AutoRemoveSeasons != options.AutoRemoveSeasons
+            || fresh.RemoveSeasonsWhenSeriesFavorited != options.RemoveSeasonsWhenSeriesFavorited
             || fresh.EnableRewatch != options.EnableRewatch
             || fresh.WaitForAiring != options.WaitForAiring
             || !string.Equals(fresh.ExemptTag, options.ExemptTag, StringComparison.OrdinalIgnoreCase)
@@ -1946,6 +1966,108 @@ public sealed class WatchlistService : IDisposable
                     }
                 }
             });
+    }
+
+    private int RemoveFavoritedSeasonsForSeries(User user, Series series, WatchlistOptions options)
+    {
+        if (!options.RemoveSeasonsWhenSeriesFavorited)
+        {
+            return 0;
+        }
+
+        List<Season> seasons;
+        try
+        {
+            seasons = _libraryManager.GetItemList(new InternalItemsQuery(user)
+            {
+                IsFavorite = true,
+                IncludeItemTypes = [BaseItemKind.Season],
+                AncestorIds = [series.Id],
+                Recursive = true
+            }).OfType<Season>().ToList();
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(
+                ex,
+                "Watchlist: failed to read favorited seasons for series '{SeriesName}' for user '{UserName}'; skipping season cleanup.",
+                series.Name,
+                user.Username);
+            return 0;
+        }
+
+        var removed = 0;
+        foreach (var season in seasons)
+        {
+            try
+            {
+                var belongsToSeries = season.SeriesId == series.Id
+                    || (season.SeriesId == Guid.Empty && season.ParentId == series.Id);
+                if (!belongsToSeries || IsExempt(season, options))
+                {
+                    continue;
+                }
+
+                var data = _userDataManager.GetUserData(user, season);
+                if (data is null || !IsCurrentlyFavorite(user, season, data.IsFavorite, eventIsFavorite: null))
+                {
+                    continue;
+                }
+
+                if (options.DryRun)
+                {
+                    _logger.LogInformation(
+                        "Watchlist dry run: would remove Season '{SeasonName}' from favorites for user '{UserName}' because series '{SeriesName}' was added.",
+                        season.Name,
+                        user.Username,
+                        series.Name);
+                    continue;
+                }
+
+                if (!ConfirmRemovalStillWanted(user, season, options))
+                {
+                    continue;
+                }
+
+                if (!Unfavorite(user, season))
+                {
+                    continue;
+                }
+
+                _stateStore.RemoveSeason(user.Id, season.Id);
+                var tombstone = _stateStore.GetRemoved(user.Id, season.Id);
+                if (tombstone is not null && tombstone.PendingReset)
+                {
+                    _stateStore.SetRemovedPending(user.Id, season.Id, false);
+                }
+
+                removed++;
+                _logger.LogInformation(
+                    "Watchlist: removed Season '{SeasonName}' from favorites for user '{UserName}' because series '{SeriesName}' was added.",
+                    season.Name,
+                    user.Username,
+                    series.Name);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(
+                    ex,
+                    "Watchlist: failed to remove favorited season '{SeasonName}' of series '{SeriesName}' for user '{UserName}'.",
+                    season.Name,
+                    series.Name,
+                    user.Username);
+            }
+        }
+
+        return removed;
     }
 
     private bool Unfavorite(User user, BaseItem item)

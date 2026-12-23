@@ -35,7 +35,7 @@ gives it watchlist behavior but cannot rename it.
    an airing item never clears anything — it just resumes tracking.
 
 No plugin UI is needed for day-to-day use. Settings live under
-**Dashboard → Plugins → Watchlist**.
+**Dashboard → Plugins → Watchlist** (click the Watchlist card or its Settings option).
 
 > **Important:** the plugin only removes an item when it observes a completion
 > *transition*. Something you star **after** already finishing it is kept, so
@@ -81,7 +81,7 @@ Use this for a local build or a release ZIP:
 
 ## Configuration
 
-Open **Dashboard → Plugins → Watchlist**:
+Open **Dashboard → Plugins → Watchlist** (click the Watchlist card or its Settings option):
 
 | Setting | Default | What it does |
 | --- | --- | --- |
@@ -90,6 +90,7 @@ Open **Dashboard → Plugins → Watchlist**:
 | **Remove movies when played** | On | Remove a favorite movie when it transitions to played. |
 | **Remove series when complete** | On | Remove a favorite series per the completion mode. |
 | **Remove seasons when fully watched** | On | Remove a favorite season when every eligible episode is played. |
+| **Remove favorited seasons when their series is added** | On | Starring a whole series removes any already-favorited seasons of that series from Favorites. Does not write a rewatch tombstone or touch exempt seasons; favoriting a season afterward is still allowed. |
 | **Start a rewatch when a removed item is re-added** | On | Clear played state and resume positions for the re-adding user. Never fires for airing items. |
 | **Ignore season zero specials** | On | Specials do not block series completion. A directly favorited season zero is always evaluated literally. |
 | **Treat a missing series status as ended** | Off | Only affects Ended + fully watched mode. |
@@ -132,6 +133,10 @@ episodes never block completion, and unaired episodes never count as watched —
 except that in latest-season mode a newest season with no aired episodes yet
 (including announced seasons with only placeholder episodes) is *not* complete;
 the plugin never falls back to an older season.
+
+Adding a whole series also removes any already-favorited seasons of that series
+(without triggering a rewatch tombstone). Explicitly favoriting a season
+afterward is still allowed and will not be cleaned up by later scans.
 
 ### Only transitions remove items
 
