@@ -58,45 +58,51 @@ public sealed class WatchlistStateStore
     {
         ArgumentNullException.ThrowIfNull(optionsSignature);
 
-        string? json = null;
-        lock (_sync)
+        // Hold the save lock across snapshot capture and disk write so two
+        // writers cannot persist snapshots out of order (older state
+        // overwriting newer state). Memory reads/writes still proceed only
+        // during the short snapshot capture, not during disk I/O.
+        lock (_saveSync)
         {
-            var state = EnsureLoadedLocked();
-            if (string.Equals(state.OptionsSignature, optionsSignature, StringComparison.Ordinal))
+            string json;
+            lock (_sync)
             {
-                return;
+                var state = EnsureLoadedLocked();
+                if (string.Equals(state.OptionsSignature, optionsSignature, StringComparison.Ordinal))
+                {
+                    return;
+                }
+
+                if (state.Users.Count > 0)
+                {
+                    _logger.LogInformation(
+                        "Watchlist: completion options changed from '{Old}' to '{New}'; clearing series observations.",
+                        state.OptionsSignature,
+                        optionsSignature);
+                }
+
+                foreach (var user in state.Users.Values)
+                {
+                    user.Series.Clear();
+                }
+
+                foreach (var key in state.Users
+                    .Where(entry => entry.Value.Movies.Count == 0 && entry.Value.Series.Count == 0 && entry.Value.Seasons.Count == 0 && entry.Value.Removed.Count == 0)
+                    .Select(entry => entry.Key)
+                    .ToList())
+                {
+                    state.Users.Remove(key);
+                }
+
+                state.OptionsSignature = optionsSignature;
+                state.SchemaVersion = CurrentSchemaVersion;
+                json = JsonSerializer.Serialize(state, JsonOptions);
             }
 
-            if (state.Users.Count > 0)
+            if (!WriteStateFileLocked(json))
             {
-                _logger.LogInformation(
-                    "Watchlist: completion options changed from '{Old}' to '{New}'; clearing series observations.",
-                    state.OptionsSignature,
-                    optionsSignature);
+                _logger.LogWarning("Watchlist: clearing series observations could not be persisted; changes remain in memory only.");
             }
-
-            foreach (var user in state.Users.Values)
-            {
-                user.Series.Clear();
-            }
-
-            foreach (var key in state.Users
-                .Where(entry => entry.Value.Movies.Count == 0 && entry.Value.Series.Count == 0 && entry.Value.Seasons.Count == 0 && entry.Value.Removed.Count == 0)
-                .Select(entry => entry.Key)
-                .ToList())
-            {
-                state.Users.Remove(key);
-            }
-
-            state.OptionsSignature = optionsSignature;
-            state.SchemaVersion = CurrentSchemaVersion;
-            json = JsonSerializer.Serialize(state, JsonOptions);
-        }
-
-        // Write outside the lock so disk latency does not stall state access.
-        if (!WriteStateFile(json))
-        {
-            _logger.LogWarning("Watchlist: clearing series observations could not be persisted; changes remain in memory only.");
         }
     }
 
@@ -578,14 +584,22 @@ public sealed class WatchlistStateStore
     /// <returns><c>true</c> when the state was written; <c>false</c> when it remains only in memory.</returns>
     public bool Save()
     {
-        string json;
         try
         {
-            lock (_sync)
+            // Serialize snapshot capture and disk write as one critical
+            // section. Disk latency stays outside _sync so state access is
+            // not blocked, while stale snapshots cannot overwrite newer ones.
+            lock (_saveSync)
             {
-                var state = EnsureLoadedLocked();
-                state.SchemaVersion = CurrentSchemaVersion;
-                json = JsonSerializer.Serialize(state, JsonOptions);
+                string json;
+                lock (_sync)
+                {
+                    var state = EnsureLoadedLocked();
+                    state.SchemaVersion = CurrentSchemaVersion;
+                    json = JsonSerializer.Serialize(state, JsonOptions);
+                }
+
+                return WriteStateFileLocked(json);
             }
         }
         catch (OperationCanceledException)
@@ -598,21 +612,6 @@ public sealed class WatchlistStateStore
             // can log and continue with in-memory-only state.
             _logger.LogError(ex, "Watchlist: failed to load state before saving to {Path}; changes remain in memory only.", _filePath);
             return false;
-        }
-
-        // Disk I/O happens outside the lock so a slow write does not stall
-        // every state read/write behind it.
-        return WriteStateFile(json);
-    }
-
-    private bool WriteStateFile(string json)
-    {
-        // Serialize writers: concurrent saves share one temp path (and the
-        // .bak copy), so the write section itself must be exclusive even
-        // though serialization happens outside the state lock.
-        lock (_saveSync)
-        {
-            return WriteStateFileLocked(json);
         }
     }
 

@@ -223,6 +223,7 @@
                 var loadedRawMode = null;
                 var dirty = false;
                 var submitting = false;
+                var loading = false;
                 var loadToken = 0;
 
                 function byId(id) {
@@ -373,11 +374,16 @@
 
                 function loadConfig() {
                     var token = ++loadToken;
+                    loading = true;
                     showLoading();
+                    // Lock the form while reloading so stale response data
+                    // cannot overwrite edits made during the request.
+                    setFormEnabled(false);
                     ApiClient.getPluginConfiguration(pluginId).then(function (config) {
                         if (token !== loadToken) {
                             return; // stale load: a newer one superseded this
                         }
+                        loading = false;
                         loadedRawMode = config.CompletionMode;
                         loadedSnapshot = knownFromConfig(config);
                         applyKnown(loadedSnapshot);
@@ -392,7 +398,17 @@
                         if (token !== loadToken) {
                             return;
                         }
+                        loading = false;
                         hideLoading();
+                        if (loadedSnapshot) {
+                            // Keep the previously loaded settings usable and
+                            // discard any half-applied reload.
+                            applyKnown(loadedSnapshot);
+                            dirty = false;
+                            setFormEnabled(true);
+                            alertUser('Failed to reload Watchlist settings. Showing the settings that were already loaded; reopen this page to retry.');
+                            return;
+                        }
                         // Stay disabled: the markup defaults are NOT the saved
                         // settings, and an enabled Save here would overwrite
                         // the real configuration with them.
@@ -408,7 +424,7 @@
 
                 form.addEventListener('submit', function (e) {
                     e.preventDefault();
-                    if (submitting || !loadedSnapshot) {
+                    if (submitting || loading || !loadedSnapshot) {
                         return;
                     }
 
@@ -495,7 +511,7 @@
                 setFormEnabled(false);
 
                 page.addEventListener('pageshow', function () {
-                    if (submitting) {
+                    if (submitting || loading) {
                         return;
                     }
                     if (dirty && loadedSnapshot) {

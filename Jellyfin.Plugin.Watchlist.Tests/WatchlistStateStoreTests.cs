@@ -524,6 +524,27 @@ public sealed class WatchlistStateStoreTests : IDisposable
         }
     }
 
+    [Fact]
+    public void ConcurrentSaves_DoNotLoseNewerSnapshots()
+    {
+        var store = CreateStore();
+        store.EnsureOptions("A");
+        var userId = Guid.NewGuid();
+        var movieIds = Enumerable.Range(0, 24).Select(_ => Guid.NewGuid()).ToArray();
+
+        Parallel.ForEach(movieIds, movieId =>
+        {
+            store.SetMoviePlayed(userId, movieId, true);
+            Assert.True(store.Save());
+        });
+
+        var reloaded = CreateStore();
+        foreach (var movieId in movieIds)
+        {
+            Assert.True(reloaded.GetMoviePlayed(userId, movieId), $"movie {movieId} missing after concurrent saves");
+        }
+    }
+
     private sealed class RecordingLogger<T> : ILogger<T>
     {
         public List<string> Messages { get; } = new();

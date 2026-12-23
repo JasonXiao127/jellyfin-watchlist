@@ -373,10 +373,11 @@ public sealed class WatchlistHostedService : IHostedService, IDisposable
 
         if (!_queue.TryEnqueue(workItem))
         {
-            // The queue counts and logs drops. A dropped user event is
-            // normally rescued by the next scan, but reconciliation may be
-            // disabled by configuration: request a forced scan on the pump
-            // (which needs no queue slot) so the transition is not lost.
+            // The queue counts and logs drops. A forced scan on the pump
+            // (which needs no queue slot) catches up on whatever state is
+            // observable, even when reconciliation is disabled. It cannot
+            // reconstruct ordering that only existed in the dropped event
+            // (for example a dropped re-add follows the offline-re-add rules).
             _logger.LogWarning(
                 "Watchlist: event for user {UserId} item {ItemId} was dropped because the queue is full; scheduling a forced reconciliation.",
                 eventArgs.UserId,

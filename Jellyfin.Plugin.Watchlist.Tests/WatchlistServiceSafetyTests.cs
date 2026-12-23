@@ -487,7 +487,7 @@ public sealed class WatchlistServiceSafetyTests : IDisposable
         harness.Store.SetRemoved(harness.User.Id, seriesId, "Series");
 
         var change = new UserDataChange(
-            userId,
+            harness.User.Id,
             seriesId,
             WatchlistItemKind.Series,
             Guid.Empty,
@@ -499,6 +499,186 @@ public sealed class WatchlistServiceSafetyTests : IDisposable
 
         Assert.NotNull(harness.Store.GetRemoved(harness.User.Id, seriesId));
         Assert.Null(harness.Store.GetSeriesObservation(harness.User.Id, seriesId));
+    }
+
+    [Fact]
+    public async Task RewatchReset_FavoriteLookupFailure_KeepsResetPending()
+    {
+        var userId = Guid.NewGuid();
+        var movieId = Guid.NewGuid();
+        var movie = new Movie { Id = movieId, Name = "Reset favorite lookup failure" };
+        var logger = new RecordingLogger<WatchlistService>();
+        var saveCalls = 0;
+        var harness = CreateHarness(
+            userId,
+            [movie],
+            _ => new UserItemData { Key = "0", Played = true, IsFavorite = false },
+            () => saveCalls++,
+            logger,
+            onItemsQuery: query => query.ItemIds is { Length: > 0 }
+                ? throw new IOException("favorite lookup failed")
+                : null);
+        harness.Store.SetRemoved(harness.User.Id, movieId, nameof(WatchlistItemKind.Movie));
+
+        var change = new UserDataChange(
+            harness.User.Id,
+            movieId,
+            WatchlistItemKind.Movie,
+            Guid.Empty,
+            Guid.Empty,
+            IsFavorite: true,
+            Played: true,
+            UserDataSaveReason.TogglePlayed);
+        await harness.Service.HandleUserDataChangesAsync([change], CancellationToken.None);
+
+        var tombstone = harness.Store.GetRemoved(harness.User.Id, movieId);
+        Assert.NotNull(tombstone);
+        Assert.True(tombstone.PendingReset);
+        Assert.Equal(0, saveCalls);
+        Assert.Contains(logger.Messages, message => message.Contains("skipping rewatch reset", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public async Task SeriesRewatchReset_PreCheckException_KeepsResetPending()
+    {
+        var userId = Guid.NewGuid();
+        var seriesId = Guid.NewGuid();
+        var series = new Series
+        {
+            Id = seriesId,
+            Name = "Reset pre-check failure",
+            Status = SeriesStatus.Ended
+        };
+        var logger = new RecordingLogger<WatchlistService>();
+        var harness = CreateHarness(
+            userId,
+            [series],
+            _ => new UserItemData { Key = "0", Played = true, IsFavorite = true },
+            () => { },
+            logger,
+            onItemsQuery: query => query.IncludeItemTypes is { Length: > 0 }
+                && query.IncludeItemTypes.Contains(BaseItemKind.Episode)
+                ? throw new IOException("episode read failed")
+                : null,
+            configureConfig: config => config.WaitForAiring = false);
+        harness.Store.SetRemoved(harness.User.Id, seriesId, nameof(WatchlistItemKind.Series));
+        Assert.True(harness.Store.Save());
+
+        var change = new UserDataChange(
+            harness.User.Id,
+            seriesId,
+            WatchlistItemKind.Series,
+            Guid.Empty,
+            Guid.Empty,
+            IsFavorite: true,
+            Played: false,
+            UserDataSaveReason.UpdateUserRating);
+        await harness.Service.HandleUserDataChangesAsync([change], CancellationToken.None);
+
+        var tombstone = harness.Store.GetRemoved(harness.User.Id, seriesId);
+        Assert.NotNull(tombstone);
+        Assert.True(tombstone.PendingReset);
+        Assert.Null(harness.Store.GetSeriesObservation(harness.User.Id, seriesId));
+        Assert.Contains(logger.Messages, message => message.Contains("keeping the reset pending", StringComparison.OrdinalIgnoreCase));
+
+        var reloaded = new WatchlistStateStore(_root, NullLogger<WatchlistStateStore>.Instance);
+        var persisted = reloaded.GetRemoved(harness.User.Id, seriesId);
+        Assert.NotNull(persisted);
+        Assert.True(persisted.PendingReset);
+    }
+
+    [Fact]
+    public async Task SeriesPendingReset_ScanEvaluationFailure_PreservesTombstonePending()
+    {
+        var userId = Guid.NewGuid();
+        var seriesId = Guid.NewGuid();
+        var series = new Series
+        {
+            Id = seriesId,
+            Name = "Pending reset scan failure",
+            Status = SeriesStatus.Ended
+        };
+        var logger = new RecordingLogger<WatchlistService>();
+        var saveCalls = 0;
+        var harness = CreateHarness(
+            userId,
+            [series],
+            _ => new UserItemData { Key = "0", Played = true, IsFavorite = true },
+            () => saveCalls++,
+            logger,
+            onItemsQuery: query => query.IncludeItemTypes is { Length: > 0 }
+                && query.IncludeItemTypes.Contains(BaseItemKind.Episode)
+                ? throw new IOException("episode read failed")
+                : null,
+            configureConfig: config => config.WaitForAiring = false);
+        harness.Store.SetRemoved(harness.User.Id, seriesId, nameof(WatchlistItemKind.Series), pendingReset: true);
+        Assert.True(harness.Store.Save());
+
+        await harness.Service.ReconcileAsync(progress: null, CancellationToken.None);
+
+        var tombstone = harness.Store.GetRemoved(harness.User.Id, seriesId);
+        Assert.NotNull(tombstone);
+        Assert.True(tombstone.PendingReset);
+        Assert.Null(harness.Store.GetSeriesObservation(harness.User.Id, seriesId));
+        Assert.Equal(0, saveCalls);
+        Assert.Contains(logger.Messages, message => message.Contains("failed to reconcile series", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public async Task EpisodeChange_PartialStateMutation_IsPersistedWhenSeriesEvaluationThrows()
+    {
+        var userId = Guid.NewGuid();
+        var seriesId = Guid.NewGuid();
+        var missingSeasonId = Guid.NewGuid();
+        var episodeId = Guid.NewGuid();
+        var series = new Series
+        {
+            Id = seriesId,
+            Name = "Partial mutation series",
+            Status = SeriesStatus.Ended
+        };
+        var episode = new Episode
+        {
+            Id = episodeId,
+            Name = "Partial mutation episode",
+            ParentId = seriesId,
+            SeriesId = seriesId,
+            SeasonId = missingSeasonId,
+            ParentIndexNumber = 1,
+            PremiereDate = DateTime.UtcNow.AddDays(-1)
+        };
+        var logger = new RecordingLogger<WatchlistService>();
+        var harness = CreateHarness(
+            userId,
+            [series],
+            _ => new UserItemData { Key = "0", Played = true, IsFavorite = true },
+            () => { },
+            logger,
+            onItemsQuery: query => query.IncludeItemTypes is { Length: > 0 }
+                && query.IncludeItemTypes.Contains(BaseItemKind.Episode)
+                ? throw new IOException("episode read failed")
+                : null,
+            libraryItems: [episode]);
+        harness.Store.SetSeasonObservation(
+            harness.User.Id,
+            missingSeasonId,
+            new SeasonObservation(true, 1, 1, "FP"));
+        Assert.True(harness.Store.Save());
+
+        var change = new UserDataChange(
+            harness.User.Id,
+            episodeId,
+            WatchlistItemKind.Episode,
+            seriesId,
+            missingSeasonId,
+            IsFavorite: false,
+            Played: true,
+            UserDataSaveReason.TogglePlayed);
+        await harness.Service.HandleUserDataChangesAsync([change], CancellationToken.None);
+
+        Assert.Contains(logger.Messages, message => message.Contains("failed to process a user data change", StringComparison.OrdinalIgnoreCase));
+        var reloaded = new WatchlistStateStore(_root, NullLogger<WatchlistStateStore>.Instance);
+        Assert.Null(reloaded.GetSeasonObservation(harness.User.Id, missingSeasonId));
     }
 
     public void Dispose()

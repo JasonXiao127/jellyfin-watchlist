@@ -350,6 +350,10 @@ public sealed class WatchlistService : IDisposable
                     }
                     catch (Exception ex)
                     {
+                        // HandleChange may have mutated state before throwing
+                        // (for example a season removal before a later series
+                        // evaluation failed). Persist that partial progress.
+                        dirty = true;
                         _logger.LogError(
                             ex,
                             "Watchlist: failed to process a user data change for item {ItemId} and user '{UserName}'.",
@@ -365,7 +369,9 @@ public sealed class WatchlistService : IDisposable
                 {
                     // Resolution failures (user lookup, state load, expiry
                     // prune) skip only this change; the rest of the dequeued
-                    // batch must not be lost with it.
+                    // batch must not be lost with it. Save any partial state
+                    // mutations defensively as well.
+                    dirty = true;
                     _logger.LogError(
                         ex,
                         "Watchlist: failed to prepare a user data change for item {ItemId} and user '{UserName}'; skipping it.",
@@ -1898,12 +1904,23 @@ public sealed class WatchlistService : IDisposable
         }
 
         // The evaluation may have run long: never clear played state on an
-        // item the user has since unfavorited.
+        // item the user has since unfavorited. Unlike removal checks, a
+        // failed favorite lookup must fail closed here too: resetting is
+        // destructive, so unconfirmed favorite state is not enough.
         var data = _userDataManager.GetUserData(user, item);
-        if (data is null || !IsCurrentlyFavorite(user, item, data.IsFavorite, eventIsFavorite: null))
+        if (data is null)
+        {
+            _logger.LogWarning(
+                "Watchlist: user data unavailable for '{ItemName}' for user '{UserName}'; skipping rewatch reset.",
+                item.Name,
+                user.Username);
+            return false;
+        }
+
+        if (!data.IsFavorite && IsFavoriteInLibrary(user, item.Id) != true)
         {
             _logger.LogInformation(
-                "Watchlist: '{ItemName}' for user '{UserName}' is no longer a favorite; skipping rewatch reset.",
+                "Watchlist: '{ItemName}' for user '{UserName}' is no longer a favorite (or its favorite status could not be confirmed); skipping rewatch reset.",
                 item.Name,
                 user.Username);
             return false;
@@ -2113,6 +2130,33 @@ public sealed class WatchlistService : IDisposable
 
     private bool TryResetMovieOnReadd(User user, Movie movie, WatchlistOptions options, bool currentPlayed)
     {
+        if (_stateStore.GetRemoved(user.Id, movie.Id) is null)
+        {
+            return false;
+        }
+
+        try
+        {
+            return TryResetMovieOnReaddCore(user, movie, options, currentPlayed);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(
+                ex,
+                "Watchlist: failed to evaluate rewatch reset for movie '{MovieName}' for user '{UserName}'; keeping the reset pending.",
+                movie.Name,
+                user.Username);
+            _stateStore.SetRemovedPending(user.Id, movie.Id, true);
+            return true;
+        }
+    }
+
+    private bool TryResetMovieOnReaddCore(User user, Movie movie, WatchlistOptions options, bool currentPlayed)
+    {
         var tombstone = _stateStore.GetRemoved(user.Id, movie.Id);
         if (tombstone is null)
         {
@@ -2184,6 +2228,33 @@ public sealed class WatchlistService : IDisposable
     }
 
     private bool TryResetSeasonOnReadd(User user, Season season, WatchlistOptions options)
+    {
+        if (_stateStore.GetRemoved(user.Id, season.Id) is null)
+        {
+            return false;
+        }
+
+        try
+        {
+            return TryResetSeasonOnReaddCore(user, season, options);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(
+                ex,
+                "Watchlist: failed to evaluate rewatch reset for season '{SeasonName}' for user '{UserName}'; keeping the reset pending.",
+                season.Name,
+                user.Username);
+            _stateStore.SetRemovedPending(user.Id, season.Id, true);
+            return true;
+        }
+    }
+
+    private bool TryResetSeasonOnReaddCore(User user, Season season, WatchlistOptions options)
     {
         var tombstone = _stateStore.GetRemoved(user.Id, season.Id);
         if (tombstone is null)
@@ -2306,6 +2377,33 @@ public sealed class WatchlistService : IDisposable
 
     private bool TryResetSeriesOnReadd(User user, Series series, WatchlistOptions options)
     {
+        if (_stateStore.GetRemoved(user.Id, series.Id) is null)
+        {
+            return false;
+        }
+
+        try
+        {
+            return TryResetSeriesOnReaddCore(user, series, options);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(
+                ex,
+                "Watchlist: failed to evaluate rewatch reset for series '{SeriesName}' for user '{UserName}'; keeping the reset pending.",
+                series.Name,
+                user.Username);
+            _stateStore.SetRemovedPending(user.Id, series.Id, true);
+            return true;
+        }
+    }
+
+    private bool TryResetSeriesOnReaddCore(User user, Series series, WatchlistOptions options)
+    {
         var tombstone = _stateStore.GetRemoved(user.Id, series.Id);
         if (tombstone is null)
         {
@@ -2334,6 +2432,12 @@ public sealed class WatchlistService : IDisposable
                 // Evaluate before dropping the tombstone so a throwing read
                 // preserves it (pending scans retry the reset later).
                 var airingBaseline = EvaluateSeries(user, series, options);
+                if (airingBaseline.IsUnknown)
+                {
+                    _stateStore.SetRemovedPending(user.Id, series.Id, true);
+                    return true;
+                }
+
                 _stateStore.RemoveRemoved(user.Id, series.Id);
                 _stateStore.SetSeriesObservation(user.Id, series.Id, ToObservation(airingBaseline));
                 _logger.LogInformation(
@@ -2345,9 +2449,21 @@ public sealed class WatchlistService : IDisposable
         }
 
         var fullyWatched = EvaluateSeriesFullyWatched(user, series, options);
+        if (fullyWatched.IsUnknown)
+        {
+            _stateStore.SetRemovedPending(user.Id, series.Id, true);
+            return true;
+        }
+
         if (!ResetPolicy.ShouldResetCompletion(fullyWatched, true, options.EnableRewatch, options.AutoRemoveSeries, IsExempt(series, options)))
         {
             var post = EvaluateSeries(user, series, options);
+            if (post.IsUnknown)
+            {
+                _stateStore.SetRemovedPending(user.Id, series.Id, true);
+                return true;
+            }
+
             _stateStore.RemoveRemoved(user.Id, series.Id);
             _stateStore.SetSeriesObservation(user.Id, series.Id, ToObservation(post));
             RecomputeSeasonsAfterSeriesReset(user, series, options);
@@ -2385,13 +2501,19 @@ public sealed class WatchlistService : IDisposable
             }
 
             var literal = EvaluateSeriesFullyWatched(user, series, options);
-            if (literal.IsComplete)
+            if (literal.IsUnknown || literal.IsComplete)
             {
                 _stateStore.SetRemoved(user.Id, series.Id, nameof(WatchlistItemKind.Series), pendingReset: true);
                 return true;
             }
 
             var post = EvaluateSeries(user, series, options);
+            if (post.IsUnknown)
+            {
+                _stateStore.SetRemoved(user.Id, series.Id, nameof(WatchlistItemKind.Series), pendingReset: true);
+                return true;
+            }
+
             _stateStore.RemoveRemoved(user.Id, series.Id);
             _stateStore.SetSeriesObservation(user.Id, series.Id, ToObservation(post));
             RecomputeSeasonsAfterSeriesReset(user, series, options);
@@ -2628,6 +2750,11 @@ public sealed class WatchlistService : IDisposable
             // Evaluate before dropping the tombstone: a throwing evaluation
             // must preserve both the tombstone and any baseline.
             var current = EvaluateSeries(user, series, options);
+            if (current.IsUnknown)
+            {
+                return true;
+            }
+
             _stateStore.RemoveRemoved(user.Id, series.Id);
             _stateStore.SetSeriesObservation(user.Id, series.Id, ToObservation(current));
             return true;
@@ -2636,6 +2763,11 @@ public sealed class WatchlistService : IDisposable
         if (!options.EnableRewatch || !options.AutoRemoveSeries || IsExempt(series, options))
         {
             var postExempt = EvaluateSeries(user, series, options);
+            if (postExempt.IsUnknown)
+            {
+                return true;
+            }
+
             _stateStore.RemoveRemoved(user.Id, series.Id);
             _stateStore.SetSeriesObservation(user.Id, series.Id, ToObservation(postExempt));
             return true;
@@ -2657,6 +2789,12 @@ public sealed class WatchlistService : IDisposable
                 // Evaluate before dropping the tombstone so a throwing read
                 // preserves it (pending scans retry the reset later).
                 var airingBaseline = EvaluateSeries(user, series, options);
+                if (airingBaseline.IsUnknown)
+                {
+                    _stateStore.SetRemovedPending(user.Id, series.Id, true);
+                    return true;
+                }
+
                 _stateStore.RemoveRemoved(user.Id, series.Id);
                 _stateStore.SetSeriesObservation(user.Id, series.Id, ToObservation(airingBaseline));
                 _logger.LogInformation(
@@ -2668,9 +2806,19 @@ public sealed class WatchlistService : IDisposable
         }
 
         var fullyWatched = EvaluateSeriesFullyWatched(user, series, options);
+        if (fullyWatched.IsUnknown)
+        {
+            return true;
+        }
+
         if (!fullyWatched.IsComplete)
         {
             var post = EvaluateSeries(user, series, options);
+            if (post.IsUnknown)
+            {
+                return true;
+            }
+
             _stateStore.RemoveRemoved(user.Id, series.Id);
             _stateStore.SetSeriesObservation(user.Id, series.Id, ToObservation(post));
             RecomputeSeasonsAfterSeriesReset(user, series, options);
@@ -2697,13 +2845,19 @@ public sealed class WatchlistService : IDisposable
             }
 
             var literal = EvaluateSeriesFullyWatched(user, series, options);
-            if (literal.IsComplete)
+            if (literal.IsUnknown || literal.IsComplete)
             {
                 _stateStore.SetRemoved(user.Id, series.Id, nameof(WatchlistItemKind.Series), pendingReset: true);
                 return true;
             }
 
             var post = EvaluateSeries(user, series, options);
+            if (post.IsUnknown)
+            {
+                _stateStore.SetRemoved(user.Id, series.Id, nameof(WatchlistItemKind.Series), pendingReset: true);
+                return true;
+            }
+
             _stateStore.RemoveRemoved(user.Id, series.Id);
             _stateStore.SetSeriesObservation(user.Id, series.Id, ToObservation(post));
             RecomputeSeasonsAfterSeriesReset(user, series, options);
@@ -2823,7 +2977,10 @@ public sealed class WatchlistService : IDisposable
             if (seriesData is not null && IsCurrentlyFavorite(user, series, seriesData.IsFavorite, eventIsFavorite: null))
             {
                 var post = EvaluateSeries(user, series, options);
-                _stateStore.SetSeriesObservation(user.Id, series.Id, ToObservation(post));
+                if (!post.IsUnknown)
+                {
+                    _stateStore.SetSeriesObservation(user.Id, series.Id, ToObservation(post));
+                }
             }
         }
         catch (OperationCanceledException)

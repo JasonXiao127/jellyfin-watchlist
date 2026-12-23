@@ -40,8 +40,12 @@ public sealed record WatchlistOptions(
         ArgumentNullException.ThrowIfNull(config);
 
         var mode = CompletionMode.EndedAndFullyWatched;
-        if (!Enum.TryParse<CompletionMode>(config.CompletionMode, ignoreCase: true, out var parsed)
-            || !Enum.IsDefined(typeof(CompletionMode), parsed))
+        var rawMode = config.CompletionMode?.Trim();
+        var matchedMode = rawMode is null
+            ? null
+            : Enum.GetNames<CompletionMode>()
+                .FirstOrDefault(name => string.Equals(name, rawMode, StringComparison.OrdinalIgnoreCase));
+        if (matchedMode is null)
         {
             // Strip CR/LF so a hand-edited value cannot forge extra log lines.
             var shown = (config.CompletionMode ?? string.Empty).Replace("\r", " ").Replace("\n", " ");
@@ -50,7 +54,7 @@ public sealed record WatchlistOptions(
         }
         else
         {
-            mode = parsed;
+            mode = Enum.Parse<CompletionMode>(matchedMode);
         }
 
         return new WatchlistOptions(
