@@ -518,6 +518,119 @@ public sealed class WatchlistService : IDisposable
             }
         }
 
+        var seriesCleanedSeasonIds = new HashSet<Guid>();
+
+        foreach (var show in allSeries)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            processedCount++;
+
+            try
+            {
+                if (!RefreshOptionsForScan(ref options, out aborted, forceReconcile))
+                {
+                    return removed;
+                }
+
+                if (TryResetPendingSeriesInScan(user, show, options))
+                {
+                    continue;
+                }
+
+                // As with movies, keep iterating so enabling series removal
+                // mid-scan takes effect for the remaining items.
+                if (!options.AutoRemoveSeries)
+                {
+                    continue;
+                }
+
+                if (IsExempt(show, options))
+                {
+                    _stateStore.RemoveSeries(user.Id, show.Id);
+                    _stateStore.RemoveRemoved(user.Id, show.Id);
+                    continue;
+                }
+
+                var current = EvaluateSeries(user, show, options, out var snapshots);
+                var observed = _stateStore.GetSeriesObservation(user.Id, show.Id);
+
+                if (observed is null
+                    && options.AutoRemoveSeries
+                    && options.RemoveSeasonsWhenSeriesFavorited)
+                {
+                    removed += RemoveFavoritedSeasonsForSeries(user, show, options, seriesCleanedSeasonIds);
+                }
+
+                if (RemovalPolicy.ShouldRemoveSeries(observed, current))
+                {
+                    if (options.WaitForAiring)
+                    {
+                        var seriesAiring = GetSeriesAiringFromSnapshots(snapshots, options);
+                        if (seriesAiring.IsAiring)
+                        {
+                            if (options.DryRun)
+                            {
+                                LogDryRunButAiring(user, show, seriesAiring);
+                                continue;
+                            }
+
+                            LogAiringKept(user, show, seriesAiring);
+                            _stateStore.SetSeriesObservation(
+                                user.Id,
+                                show.Id,
+                                ToObservation(current));
+                            continue;
+                        }
+                    }
+
+                    if (options.DryRun)
+                    {
+                        LogWouldRemove(user, show);
+                        continue;
+                    }
+
+                    if (!ConfirmRemovalStillWanted(user, show, options))
+                    {
+                        continue;
+                    }
+
+                    if (!Unfavorite(user, show))
+                    {
+                        // Keep the baseline so a later event or scan retries.
+                        // A tombstone is only valid when the favorite was actually removed.
+                        continue;
+                    }
+
+                    removed++;
+                    _stateStore.RemoveSeries(user.Id, show.Id);
+                    _stateStore.SetRemoved(user.Id, show.Id, nameof(WatchlistItemKind.Series));
+                }
+                else if (observed is null || (!options.DryRun && RemovalPolicy.ShouldReplaceSeriesObservation(observed, current)))
+                {
+                    _stateStore.SetSeriesObservation(
+                        user.Id,
+                        show.Id,
+                        ToObservation(current));
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(
+                    ex,
+                    "Watchlist: failed to reconcile series '{SeriesName}' for user '{UserName}'.",
+                    show.Name,
+                    user.Username);
+            }
+        }
+
         foreach (var season in allSeasons)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -528,6 +641,16 @@ public sealed class WatchlistService : IDisposable
                 if (!RefreshOptionsForScan(ref options, out aborted, forceReconcile))
                 {
                     return removed;
+                }
+
+                // Series cleanup already removed (or, in dry-run, logged the
+                // removal of) this season. Do not process it again: doing so
+                // would resurrect a baseline, write a rewatch tombstone that
+                // the series-cleanup path intentionally avoids, or duplicate
+                // the dry-run log.
+                if (seriesCleanedSeasonIds.Contains(season.Id))
+                {
+                    continue;
                 }
 
                 if (TryResetPendingSeasonInScan(user, season, options))
@@ -624,117 +747,6 @@ public sealed class WatchlistService : IDisposable
                     ex,
                     "Watchlist: failed to reconcile season '{SeasonName}' for user '{UserName}'.",
                     season.Name,
-                    user.Username);
-            }
-        }
-
-        foreach (var show in allSeries)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            processedCount++;
-
-            try
-            {
-                if (!RefreshOptionsForScan(ref options, out aborted, forceReconcile))
-                {
-                    return removed;
-                }
-
-                if (TryResetPendingSeriesInScan(user, show, options))
-                {
-                    continue;
-                }
-
-                // As with movies, keep iterating so enabling series removal
-                // mid-scan takes effect for the remaining items.
-                if (!options.AutoRemoveSeries)
-                {
-                    continue;
-                }
-
-                if (IsExempt(show, options))
-                {
-                    _stateStore.RemoveSeries(user.Id, show.Id);
-                    _stateStore.RemoveRemoved(user.Id, show.Id);
-                    continue;
-                }
-
-                var current = EvaluateSeries(user, show, options, out var snapshots);
-                var observed = _stateStore.GetSeriesObservation(user.Id, show.Id);
-
-                if (observed is null
-                    && options.AutoRemoveSeries
-                    && options.RemoveSeasonsWhenSeriesFavorited)
-                {
-                    removed += RemoveFavoritedSeasonsForSeries(user, show, options);
-                }
-
-                if (RemovalPolicy.ShouldRemoveSeries(observed, current))
-                {
-                    if (options.WaitForAiring)
-                    {
-                        var seriesAiring = GetSeriesAiringFromSnapshots(snapshots, options);
-                        if (seriesAiring.IsAiring)
-                        {
-                            if (options.DryRun)
-                            {
-                                LogDryRunButAiring(user, show, seriesAiring);
-                                continue;
-                            }
-
-                            LogAiringKept(user, show, seriesAiring);
-                            _stateStore.SetSeriesObservation(
-                                user.Id,
-                                show.Id,
-                                ToObservation(current));
-                            continue;
-                        }
-                    }
-
-                    if (options.DryRun)
-                    {
-                        LogWouldRemove(user, show);
-                        continue;
-                    }
-
-                    if (!ConfirmRemovalStillWanted(user, show, options))
-                    {
-                        continue;
-                    }
-
-                    if (!Unfavorite(user, show))
-                    {
-                        // Keep the baseline so a later event or scan retries.
-                        // A tombstone is only valid when the favorite was actually removed.
-                        continue;
-                    }
-
-                    removed++;
-                    _stateStore.RemoveSeries(user.Id, show.Id);
-                    _stateStore.SetRemoved(user.Id, show.Id, nameof(WatchlistItemKind.Series));
-                }
-                else if (observed is null || (!options.DryRun && RemovalPolicy.ShouldReplaceSeriesObservation(observed, current)))
-                {
-                    _stateStore.SetSeriesObservation(
-                        user.Id,
-                        show.Id,
-                        ToObservation(current));
-                }
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(
-                    ex,
-                    "Watchlist: failed to reconcile series '{SeriesName}' for user '{UserName}'.",
-                    show.Name,
                     user.Username);
             }
         }
@@ -957,7 +969,10 @@ public sealed class WatchlistService : IDisposable
         var hasTombstone = _stateStore.GetRemoved(user.Id, series.Id) is not null;
         var seriesExempt = IsExempt(series, options);
         var dirty = false;
-        if (!seriesExempt && (observed is null || hasTombstone) && options.RemoveSeasonsWhenSeriesFavorited)
+        if (!seriesExempt
+            && options.AutoRemoveSeries
+            && (observed is null || hasTombstone)
+            && options.RemoveSeasonsWhenSeriesFavorited)
         {
             if (RemoveFavoritedSeasonsForSeries(user, series, options) > 0)
             {
@@ -1968,7 +1983,11 @@ public sealed class WatchlistService : IDisposable
             });
     }
 
-    private int RemoveFavoritedSeasonsForSeries(User user, Series series, WatchlistOptions options)
+    private int RemoveFavoritedSeasonsForSeries(
+        User user,
+        Series series,
+        WatchlistOptions options,
+        ISet<Guid>? cleanedSeasonIds = null)
     {
         if (!options.RemoveSeasonsWhenSeriesFavorited)
         {
@@ -2025,6 +2044,7 @@ public sealed class WatchlistService : IDisposable
                         season.Name,
                         user.Username,
                         series.Name);
+                    cleanedSeasonIds?.Add(season.Id);
                     continue;
                 }
 
@@ -2045,6 +2065,7 @@ public sealed class WatchlistService : IDisposable
                     _stateStore.SetRemovedPending(user.Id, season.Id, false);
                 }
 
+                cleanedSeasonIds?.Add(season.Id);
                 removed++;
                 _logger.LogInformation(
                     "Watchlist: removed Season '{SeasonName}' from favorites for user '{UserName}' because series '{SeriesName}' was added.",
