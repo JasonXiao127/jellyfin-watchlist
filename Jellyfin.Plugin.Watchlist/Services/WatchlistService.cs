@@ -532,6 +532,21 @@ public sealed class WatchlistService : IDisposable
                     return removed;
                 }
 
+                // A tombstone means this series was auto-removed and has been
+                // re-added while the plugin was offline. Clean up favorited
+                // seasons before the pending-reset path consumes the tombstone,
+                // matching the live HandleSeries event path.
+                var seriesExempt = IsExempt(show, options);
+                var seasonCleanupRan = false;
+                if (_stateStore.GetRemoved(user.Id, show.Id) is not null
+                    && !seriesExempt
+                    && options.AutoRemoveSeries
+                    && options.RemoveSeasonsWhenSeriesFavorited)
+                {
+                    removed += RemoveFavoritedSeasonsForSeries(user, show, options, seriesCleanedSeasonIds);
+                    seasonCleanupRan = true;
+                }
+
                 if (TryResetPendingSeriesInScan(user, show, options))
                 {
                     continue;
@@ -544,7 +559,7 @@ public sealed class WatchlistService : IDisposable
                     continue;
                 }
 
-                if (IsExempt(show, options))
+                if (seriesExempt)
                 {
                     _stateStore.RemoveSeries(user.Id, show.Id);
                     _stateStore.RemoveRemoved(user.Id, show.Id);
@@ -554,7 +569,8 @@ public sealed class WatchlistService : IDisposable
                 var current = EvaluateSeries(user, show, options, out var snapshots);
                 var observed = _stateStore.GetSeriesObservation(user.Id, show.Id);
 
-                if (observed is null
+                if (!seasonCleanupRan
+                    && observed is null
                     && options.AutoRemoveSeries
                     && options.RemoveSeasonsWhenSeriesFavorited)
                 {
@@ -782,8 +798,7 @@ public sealed class WatchlistService : IDisposable
         var item = _libraryManager.GetItemById(change.ItemId);
         if (item is null)
         {
-            _stateStore.RemoveDeletedItem(user.Id, change.ItemId);
-            return true;
+            return _stateStore.RemoveDeletedItem(user.Id, change.ItemId);
         }
 
         // An episode's own favorite flag is irrelevant. The watchlist entry is
@@ -819,8 +834,7 @@ public sealed class WatchlistService : IDisposable
 
         if (!IsCurrentlyFavorite(user, item, data.IsFavorite, change.IsFavorite))
         {
-            _stateStore.RemoveItem(user.Id, item.Id);
-            return true;
+            return _stateStore.RemoveItem(user.Id, item.Id);
         }
 
         return item switch
@@ -844,10 +858,10 @@ public sealed class WatchlistService : IDisposable
             // tracking; exempt items are still untracked while tagged.
             if (IsExempt(movie, options))
             {
-                _stateStore.RemoveMovie(user.Id, movie.Id);
+                var removed = _stateStore.RemoveMovie(user.Id, movie.Id);
                 // Dropping the tombstone: an exempt re-add must not reset later.
-                _stateStore.RemoveRemoved(user.Id, movie.Id);
-                return true;
+                removed |= _stateStore.RemoveRemoved(user.Id, movie.Id);
+                return removed;
             }
 
             return false;
@@ -986,9 +1000,9 @@ public sealed class WatchlistService : IDisposable
             // tracking; exempt items are still untracked while tagged.
             if (seriesExempt)
             {
-                _stateStore.RemoveSeries(user.Id, series.Id);
-                _stateStore.RemoveRemoved(user.Id, series.Id);
-                return true;
+                var removed = _stateStore.RemoveSeries(user.Id, series.Id);
+                removed |= _stateStore.RemoveRemoved(user.Id, series.Id);
+                return dirty || removed;
             }
 
             return dirty;
@@ -1104,17 +1118,16 @@ public sealed class WatchlistService : IDisposable
 
         if (!IsCurrentlyFavorite(user, season, data.IsFavorite, change.IsFavorite))
         {
-            _stateStore.RemoveItem(user.Id, season.Id);
-            return true;
+            return _stateStore.RemoveItem(user.Id, season.Id);
         }
 
         if (!options.AutoRemoveSeasons || IsExempt(season, options))
         {
             if (IsExempt(season, options))
             {
-                _stateStore.RemoveSeason(user.Id, season.Id);
-                _stateStore.RemoveRemoved(user.Id, season.Id);
-                return true;
+                var removed = _stateStore.RemoveSeason(user.Id, season.Id);
+                removed |= _stateStore.RemoveRemoved(user.Id, season.Id);
+                return removed;
             }
 
             return false;
@@ -1241,9 +1254,9 @@ public sealed class WatchlistService : IDisposable
             var season = _libraryManager.GetItemById(seasonId) as Season;
             if (season is null)
             {
-                _stateStore.RemoveSeason(user.Id, seasonId);
-                _stateStore.RemoveDeletedItem(user.Id, seasonId);
-                dirty = true;
+                var removed = _stateStore.RemoveSeason(user.Id, seasonId);
+                removed |= _stateStore.RemoveDeletedItem(user.Id, seasonId);
+                dirty |= removed;
             }
             else
             {
@@ -1258,8 +1271,7 @@ public sealed class WatchlistService : IDisposable
                 else if (seasonData is not null)
                 {
                     // Not a favorite: drop stale observation but keep tombstones.
-                    _stateStore.RemoveSeason(user.Id, season.Id);
-                    dirty = true;
+                    dirty |= _stateStore.RemoveSeason(user.Id, season.Id);
                 }
             }
         }
@@ -1272,8 +1284,7 @@ public sealed class WatchlistService : IDisposable
         {
             if (seriesId != Guid.Empty)
             {
-                _stateStore.RemoveSeries(user.Id, seriesId);
-                dirty = true;
+                dirty |= _stateStore.RemoveSeries(user.Id, seriesId);
             }
 
             return dirty;
@@ -1291,8 +1302,8 @@ public sealed class WatchlistService : IDisposable
         // "not favorite", since it can stay stale after a library scan.
         if (!IsCurrentlyFavorite(user, series, seriesData.IsFavorite, eventIsFavorite: null))
         {
-            _stateStore.RemoveSeries(user.Id, series.Id);
-            return true;
+            dirty |= _stateStore.RemoveSeries(user.Id, series.Id);
+            return dirty;
         }
 
         if (!options.AutoRemoveSeries || IsExempt(series, options))
@@ -1301,9 +1312,9 @@ public sealed class WatchlistService : IDisposable
             // tracking; exempt items are still untracked while tagged.
             if (IsExempt(series, options))
             {
-                _stateStore.RemoveSeries(user.Id, series.Id);
-                _stateStore.RemoveRemoved(user.Id, series.Id);
-                return true;
+                var removed = _stateStore.RemoveSeries(user.Id, series.Id);
+                removed |= _stateStore.RemoveRemoved(user.Id, series.Id);
+                return dirty || removed;
             }
 
             return dirty;
@@ -1383,9 +1394,9 @@ public sealed class WatchlistService : IDisposable
         {
             if (IsExempt(season, options))
             {
-                _stateStore.RemoveSeason(user.Id, season.Id);
-                _stateStore.RemoveRemoved(user.Id, season.Id);
-                return true;
+                var removed = _stateStore.RemoveSeason(user.Id, season.Id);
+                removed |= _stateStore.RemoveRemoved(user.Id, season.Id);
+                return removed;
             }
 
             return false;
@@ -2201,24 +2212,28 @@ public sealed class WatchlistService : IDisposable
 
         // Seasons often carry no tags of their own: a tag placed on the
         // parent series must also protect a favorited season of that series.
-        if (item is Season season && season.SeriesId != Guid.Empty)
+        if (item is Season season)
         {
-            try
+            var parentSeriesId = season.SeriesId != Guid.Empty ? season.SeriesId : season.ParentId;
+            if (parentSeriesId != Guid.Empty)
             {
-                var parent = _libraryManager.GetItemById(season.SeriesId);
-                return parent is not null && ExemptTagMatcher.Matches(parent.Tags, options.ExemptTag);
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                // Fail closed: a transient lookup failure must not make an
-                // exempt-via-parent season removable on this pass. Callers'
-                // per-item/per-change catches preserve tracking.
-                _logger.LogWarning(ex, "Watchlist: failed to read parent series of season '{SeasonName}' for exempt-tag check; skipping this pass.", season.Name);
-                throw;
+                try
+                {
+                    var parent = _libraryManager.GetItemById(parentSeriesId);
+                    return parent is not null && ExemptTagMatcher.Matches(parent.Tags, options.ExemptTag);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    // Fail closed: a transient lookup failure must not make an
+                    // exempt-via-parent season removable on this pass. Callers'
+                    // per-item/per-change catches preserve tracking.
+                    _logger.LogWarning(ex, "Watchlist: failed to read parent series of season '{SeasonName}' for exempt-tag check; skipping this pass.", season.Name);
+                    throw;
+                }
             }
         }
 

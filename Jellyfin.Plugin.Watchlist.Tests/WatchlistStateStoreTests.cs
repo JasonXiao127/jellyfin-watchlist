@@ -421,6 +421,59 @@ public sealed class WatchlistStateStoreTests : IDisposable
     }
 
     [Fact]
+    public void RemoveMethods_ReturnTrueOnlyWhenSomethingWasRemoved()
+    {
+        var userId = Guid.NewGuid();
+        var movieId = Guid.NewGuid();
+        var seriesId = Guid.NewGuid();
+        var seasonId = Guid.NewGuid();
+        var itemId = Guid.NewGuid();
+        var sharedId = Guid.NewGuid();
+
+        var store = CreateStore();
+        store.EnsureOptions("A");
+
+        // Absent entries report false, including unknown users.
+        Assert.False(store.RemoveMovie(userId, movieId));
+        Assert.False(store.RemoveSeries(userId, seriesId));
+        Assert.False(store.RemoveSeason(userId, seasonId));
+        Assert.False(store.RemoveItem(userId, itemId));
+        Assert.False(store.RemoveDeletedItem(userId, itemId));
+        Assert.False(store.RemoveRemoved(userId, itemId));
+        Assert.False(store.RemoveMovie(Guid.NewGuid(), movieId));
+
+        store.SetMoviePlayed(userId, movieId, true);
+        Assert.True(store.RemoveMovie(userId, movieId));
+        Assert.False(store.RemoveMovie(userId, movieId));
+
+        store.SetSeriesObservation(userId, seriesId, new SeriesObservation(true, 1, 1));
+        Assert.True(store.RemoveSeries(userId, seriesId));
+        Assert.False(store.RemoveSeries(userId, seriesId));
+
+        store.SetSeasonObservation(userId, seasonId, new SeasonObservation(true, 1, 1));
+        Assert.True(store.RemoveSeason(userId, seasonId));
+        Assert.False(store.RemoveSeason(userId, seasonId));
+
+        // RemoveItem clears every observation kind for the id but preserves tombstones.
+        store.SetMoviePlayed(userId, sharedId, true);
+        store.SetSeriesObservation(userId, sharedId, new SeriesObservation(true, 1, 1));
+        store.SetSeasonObservation(userId, sharedId, new SeasonObservation(true, 1, 1));
+        store.SetRemoved(userId, sharedId, "Movie");
+        Assert.True(store.RemoveItem(userId, sharedId));
+        Assert.False(store.RemoveItem(userId, sharedId));
+        Assert.NotNull(store.GetRemoved(userId, sharedId));
+
+        // RemoveDeletedItem also clears the tombstone and reports that removal.
+        Assert.True(store.RemoveDeletedItem(userId, sharedId));
+        Assert.Null(store.GetRemoved(userId, sharedId));
+        Assert.False(store.RemoveDeletedItem(userId, sharedId));
+
+        store.SetRemoved(userId, itemId, "Series");
+        Assert.True(store.RemoveRemoved(userId, itemId));
+        Assert.False(store.RemoveRemoved(userId, itemId));
+    }
+
+    [Fact]
     public void RemoveUser_RemovesAllObservationsAndTombstones()
     {
         var userId = Guid.NewGuid();

@@ -295,12 +295,15 @@ public sealed class WatchlistStateStore
     /// <summary>
     /// Removes a removal tombstone.
     /// </summary>
-    public void RemoveRemoved(Guid userId, Guid itemId)
+    /// <param name="userId">The user id.</param>
+    /// <param name="itemId">The item id.</param>
+    /// <returns><c>true</c> when a tombstone was removed; otherwise <c>false</c>.</returns>
+    public bool RemoveRemoved(Guid userId, Guid itemId)
     {
         lock (_sync)
         {
             var user = FindUserLocked(userId);
-            user?.Removed.Remove(Key(itemId));
+            return user is not null && user.Removed.Remove(Key(itemId));
         }
     }
 
@@ -390,12 +393,13 @@ public sealed class WatchlistStateStore
     /// </summary>
     /// <param name="userId">The user id.</param>
     /// <param name="itemId">The movie id.</param>
-    public void RemoveMovie(Guid userId, Guid itemId)
+    /// <returns><c>true</c> when an observation was removed; otherwise <c>false</c>.</returns>
+    public bool RemoveMovie(Guid userId, Guid itemId)
     {
         lock (_sync)
         {
             var user = FindUserLocked(userId);
-            user?.Movies.Remove(Key(itemId));
+            return user is not null && user.Movies.Remove(Key(itemId));
         }
     }
 
@@ -404,12 +408,13 @@ public sealed class WatchlistStateStore
     /// </summary>
     /// <param name="userId">The user id.</param>
     /// <param name="itemId">The series id.</param>
-    public void RemoveSeries(Guid userId, Guid itemId)
+    /// <returns><c>true</c> when an observation was removed; otherwise <c>false</c>.</returns>
+    public bool RemoveSeries(Guid userId, Guid itemId)
     {
         lock (_sync)
         {
             var user = FindUserLocked(userId);
-            user?.Series.Remove(Key(itemId));
+            return user is not null && user.Series.Remove(Key(itemId));
         }
     }
 
@@ -418,12 +423,13 @@ public sealed class WatchlistStateStore
     /// </summary>
     /// <param name="userId">The user id.</param>
     /// <param name="itemId">The season id.</param>
-    public void RemoveSeason(Guid userId, Guid itemId)
+    /// <returns><c>true</c> when an observation was removed; otherwise <c>false</c>.</returns>
+    public bool RemoveSeason(Guid userId, Guid itemId)
     {
         lock (_sync)
         {
             var user = FindUserLocked(userId);
-            user?.Seasons.Remove(Key(itemId));
+            return user is not null && user.Seasons.Remove(Key(itemId));
         }
     }
 
@@ -433,41 +439,47 @@ public sealed class WatchlistStateStore
     /// </summary>
     /// <param name="userId">The user id.</param>
     /// <param name="itemId">The item id.</param>
-    public void RemoveItem(Guid userId, Guid itemId)
+    /// <returns><c>true</c> when any observation was removed; otherwise <c>false</c>.</returns>
+    public bool RemoveItem(Guid userId, Guid itemId)
     {
         lock (_sync)
         {
             var user = FindUserLocked(userId);
             if (user is null)
             {
-                return;
+                return false;
             }
 
             var key = Key(itemId);
-            user.Movies.Remove(key);
-            user.Series.Remove(key);
-            user.Seasons.Remove(key);
+            var removed = user.Movies.Remove(key);
+            removed |= user.Series.Remove(key);
+            removed |= user.Seasons.Remove(key);
+            return removed;
         }
     }
 
     /// <summary>
     /// Removes observations and tombstones for an item that no longer exists in the library.
     /// </summary>
-    public void RemoveDeletedItem(Guid userId, Guid itemId)
+    /// <param name="userId">The user id.</param>
+    /// <param name="itemId">The item id.</param>
+    /// <returns><c>true</c> when any observation or tombstone was removed; otherwise <c>false</c>.</returns>
+    public bool RemoveDeletedItem(Guid userId, Guid itemId)
     {
         lock (_sync)
         {
             var user = FindUserLocked(userId);
             if (user is null)
             {
-                return;
+                return false;
             }
 
             var key = Key(itemId);
-            user.Movies.Remove(key);
-            user.Series.Remove(key);
-            user.Seasons.Remove(key);
-            user.Removed.Remove(key);
+            var removed = user.Movies.Remove(key);
+            removed |= user.Series.Remove(key);
+            removed |= user.Seasons.Remove(key);
+            removed |= user.Removed.Remove(key);
+            return removed;
         }
     }
 

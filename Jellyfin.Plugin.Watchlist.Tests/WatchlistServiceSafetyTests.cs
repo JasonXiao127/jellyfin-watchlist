@@ -1245,6 +1245,258 @@ public sealed class WatchlistServiceSafetyTests : IDisposable
             message => message.Contains("because series", StringComparison.Ordinal));
     }
 
+    [Fact]
+    public async Task NonWatchlistMovieAndEpisodeEvents_DoNotCreateOrRewriteStateFile()
+    {
+        var userId = Guid.NewGuid();
+        var movieId = Guid.NewGuid();
+        var seriesId = Guid.NewGuid();
+        var seasonId = Guid.NewGuid();
+        var episodeId = Guid.NewGuid();
+        var movie = new Movie { Id = movieId, Name = "Not a favorite movie" };
+        var series = new Series { Id = seriesId, Name = "Not a favorite series", Status = SeriesStatus.Ended };
+        var season = new Season
+        {
+            Id = seasonId,
+            Name = "Season 1",
+            SeriesId = seriesId,
+            ParentId = seriesId,
+            IndexNumber = 1
+        };
+        var episode = new Episode
+        {
+            Id = episodeId,
+            Name = "Episode 1",
+            ParentId = seasonId,
+            SeasonId = seasonId,
+            SeriesId = seriesId,
+            IndexNumber = 1,
+            ParentIndexNumber = 1,
+            PremiereDate = DateTime.UtcNow.AddDays(-1)
+        };
+        var saveCalls = 0;
+        var harness = CreateHarness(
+            userId,
+            favorites: [],
+            getUserData: _ => new UserItemData { Key = "0", Played = true, IsFavorite = false },
+            onSave: () => saveCalls++,
+            favoriteLookupReturnsEmpty: true,
+            libraryItems: [movie, series, season, episode]);
+
+        // Load and align the state store first so the batch's options check
+        // cannot be the source of a write; the events themselves must not
+        // create or rewrite the file.
+        harness.Store.EnsureOptions(WatchlistOptions.From(new PluginConfiguration()).Signature);
+        var statePath = Path.Combine(_root, "watchlist", "state.json");
+        Assert.True(File.Exists(statePath));
+        File.Delete(statePath);
+
+        var changes = new[]
+        {
+            new UserDataChange(
+                harness.User.Id,
+                movieId,
+                WatchlistItemKind.Movie,
+                Guid.Empty,
+                Guid.Empty,
+                IsFavorite: false,
+                Played: true,
+                UserDataSaveReason.TogglePlayed),
+            new UserDataChange(
+                harness.User.Id,
+                episodeId,
+                WatchlistItemKind.Episode,
+                seriesId,
+                seasonId,
+                IsFavorite: false,
+                Played: true,
+                UserDataSaveReason.TogglePlayed)
+        };
+
+        await harness.Service.HandleUserDataChangesAsync(changes, CancellationToken.None);
+
+        Assert.Equal(0, saveCalls);
+        Assert.False(File.Exists(statePath));
+
+        // Existing state must not be rewritten either.
+        Assert.True(harness.Store.Save());
+        var oldWriteTime = new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        File.SetLastWriteTimeUtc(statePath, oldWriteTime);
+
+        await harness.Service.HandleUserDataChangesAsync(changes, CancellationToken.None);
+
+        Assert.Equal(0, saveCalls);
+        Assert.Equal(oldWriteTime, File.GetLastWriteTimeUtc(statePath));
+    }
+
+    [Fact]
+    public async Task Reconcile_OfflineSeriesReaddWithTombstone_RemovesFavoritedSeasonsBeforeReset()
+    {
+        var userId = Guid.NewGuid();
+        var seriesId = Guid.NewGuid();
+        var seasonId = Guid.NewGuid();
+        var series = new Series { Id = seriesId, Name = "Offline tombstone readd", Status = SeriesStatus.Ended };
+        var season = new Season
+        {
+            Id = seasonId,
+            Name = "Season 1",
+            SeriesId = seriesId,
+            ParentId = seriesId,
+            IndexNumber = 1
+        };
+        var savedDtos = new List<UpdateUserItemDataDto>();
+        var saveCalls = 0;
+        var logger = new RecordingLogger<WatchlistService>();
+        var harness = CreateHarness(
+            userId,
+            [series, season],
+            _ => new UserItemData { Key = "0", Played = false, IsFavorite = true },
+            () => saveCalls++,
+            logger,
+            onSaveUserData: (_, dto) =>
+            {
+                if (dto is not null)
+                {
+                    savedDtos.Add(dto);
+                }
+            },
+            onItemsQuery: AvoidEpisodeQueries);
+        harness.Store.EnsureOptions(WatchlistOptions.From(new PluginConfiguration()).Signature);
+        harness.Store.SetRemoved(harness.User.Id, seriesId, nameof(WatchlistItemKind.Series));
+        harness.Store.SetSeasonObservation(harness.User.Id, seasonId, new SeasonObservation(false, 2, 1, "SEASON"));
+
+        await harness.Service.ReconcileAsync(progress: null, CancellationToken.None);
+
+        Assert.Equal(1, saveCalls);
+        var dto = Assert.Single(savedDtos);
+        Assert.False(dto.IsFavorite);
+        Assert.Null(harness.Store.GetSeasonObservation(harness.User.Id, seasonId));
+        Assert.Null(harness.Store.GetRemoved(harness.User.Id, seasonId));
+        Assert.Null(harness.Store.GetRemoved(harness.User.Id, seriesId));
+        Assert.NotNull(harness.Store.GetSeriesObservation(harness.User.Id, seriesId));
+        Assert.Equal(
+            1,
+            logger.Messages.Count(message => message.Contains(
+                "because series 'Offline tombstone readd' was added",
+                StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public async Task Reconcile_OfflineSeriesReaddWithTombstone_DryRun_LogsSeasonCleanupOnce()
+    {
+        var userId = Guid.NewGuid();
+        var seriesId = Guid.NewGuid();
+        var seasonId = Guid.NewGuid();
+        var series = new Series { Id = seriesId, Name = "Dry run tombstone readd", Status = SeriesStatus.Ended };
+        var season = new Season
+        {
+            Id = seasonId,
+            Name = "Season 1",
+            SeriesId = seriesId,
+            ParentId = seriesId,
+            IndexNumber = 1
+        };
+        var saveCalls = 0;
+        var logger = new RecordingLogger<WatchlistService>();
+        var harness = CreateHarness(
+            userId,
+            [series, season],
+            _ => new UserItemData { Key = "0", Played = false, IsFavorite = true },
+            () => saveCalls++,
+            logger,
+            configureConfig: config => config.DryRun = true,
+            onItemsQuery: AvoidEpisodeQueries);
+        harness.Store.EnsureOptions(WatchlistOptions.From(new PluginConfiguration()).Signature);
+        harness.Store.SetRemoved(harness.User.Id, seriesId, nameof(WatchlistItemKind.Series));
+        harness.Store.SetSeasonObservation(harness.User.Id, seasonId, new SeasonObservation(false, 2, 1, "SEASON"));
+
+        await harness.Service.ReconcileAsync(progress: null, CancellationToken.None);
+
+        Assert.Equal(0, saveCalls);
+        var observed = harness.Store.GetSeasonObservation(harness.User.Id, seasonId);
+        Assert.NotNull(observed);
+        Assert.Equal("SEASON", observed.ContentFingerprint);
+        Assert.Equal(
+            1,
+            logger.Messages.Count(message => message.Contains(
+                "would remove Season 'Season 1'",
+                StringComparison.Ordinal)));
+        Assert.Contains(
+            logger.Messages,
+            message => message.Contains(
+                "because series 'Dry run tombstone readd' was added",
+                StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task ExemptParentSeries_ProtectsSeasonWithEmptySeriesId()
+    {
+        var userId = Guid.NewGuid();
+        var seriesId = Guid.NewGuid();
+        var seasonId = Guid.NewGuid();
+        var episodeId = Guid.NewGuid();
+        var exemptSeries = new Series
+        {
+            Id = seriesId,
+            Name = "Exempt parent",
+            Status = SeriesStatus.Ended,
+            Tags = ["keep-favorite"]
+        };
+        var season = new Season
+        {
+            Id = seasonId,
+            Name = "Malformed season",
+            SeriesId = Guid.Empty,
+            ParentId = seriesId,
+            IndexNumber = 1
+        };
+        var episode = new Episode
+        {
+            Id = episodeId,
+            Name = "Episode 1",
+            ParentId = seasonId,
+            SeasonId = seasonId,
+            SeriesId = seriesId,
+            IndexNumber = 1,
+            ParentIndexNumber = 1,
+            PremiereDate = DateTime.UtcNow.AddDays(-1)
+        };
+        var saveCalls = 0;
+        var logger = new RecordingLogger<WatchlistService>();
+        var harness = CreateHarness(
+            userId,
+            [season],
+            item => item is Episode
+                ? new UserItemData { Key = "0", Played = true, IsFavorite = false }
+                : new UserItemData { Key = "0", Played = true, IsFavorite = true },
+            () => saveCalls++,
+            logger,
+            onItemsQuery: query => query.IncludeItemTypes is { Length: > 0 }
+                && query.IncludeItemTypes.Contains(BaseItemKind.Episode)
+                ? (IReadOnlyList<BaseItem>)[episode]
+                : null,
+            libraryItems: [exemptSeries]);
+        harness.Store.EnsureOptions(WatchlistOptions.From(new PluginConfiguration()).Signature);
+        harness.Store.SetSeasonObservation(harness.User.Id, seasonId, new SeasonObservation(false, 1, 1, "OLD"));
+
+        var change = new UserDataChange(
+            harness.User.Id,
+            seasonId,
+            WatchlistItemKind.Season,
+            Guid.Empty,
+            Guid.Empty,
+            IsFavorite: true,
+            Played: true,
+            UserDataSaveReason.TogglePlayed);
+        await harness.Service.HandleUserDataChangesAsync([change], CancellationToken.None);
+
+        Assert.Equal(0, saveCalls);
+        Assert.DoesNotContain(
+            logger.Messages,
+            message => message.Contains("removed Season", StringComparison.Ordinal));
+        Assert.Null(harness.Store.GetSeasonObservation(harness.User.Id, seasonId));
+    }
+
     private static IReadOnlyList<BaseItem>? AvoidEpisodeQueries(InternalItemsQuery query)
     {
         return query.IncludeItemTypes is { Length: > 0 }

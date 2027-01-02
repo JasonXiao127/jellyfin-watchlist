@@ -90,7 +90,7 @@ Open **Dashboard → Plugins → Watchlist** (click the Watchlist card or its Se
 | **Remove movies when played** | On | Remove a favorite movie when it transitions to played. |
 | **Remove series when complete** | On | Remove a favorite series per the completion mode. |
 | **Remove seasons when fully watched** | On | Remove a favorite season when every eligible episode is played. |
-| **Remove favorited seasons when their series is added** | On | Starring a whole series removes any already-favorited seasons of that series from Favorites. Does not write a rewatch tombstone or touch exempt seasons; favoriting a season afterward is still allowed. |
+| **Remove favorited seasons when their series is added** | On | Starring a whole series removes any already-favorited seasons of that series from Favorites. Only runs when **Remove series when complete** is enabled. Does not write a rewatch tombstone or touch exempt seasons; favoriting a season afterward is still allowed. |
 | **Start a rewatch when a removed item is re-added** | On | Clear played state and resume positions for the re-adding user. Never fires for airing items. |
 | **Ignore season zero specials** | On | Specials do not block series completion. A directly favorited season zero is always evaluated literally. |
 | **Treat a missing series status as ended** | Off | Only affects Ended + fully watched mode. |
@@ -135,8 +135,9 @@ except that in latest-season mode a newest season with no aired episodes yet
 the plugin never falls back to an older season.
 
 Adding a whole series also removes any already-favorited seasons of that series
-(without triggering a rewatch tombstone). Explicitly favoriting a season
-afterward is still allowed and will not be cleaned up by later scans.
+(without triggering a rewatch tombstone), but only when **Remove series when
+complete** is enabled. Explicitly favoriting a season afterward is still allowed
+and will not be cleaned up by later scans.
 
 ### Only transitions remove items
 
